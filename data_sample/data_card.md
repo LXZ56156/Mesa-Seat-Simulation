@@ -53,3 +53,12 @@
 ## 6. 隐私与局限性声明
 - **隐私合规**：全部数据均为程序生成的匿名模拟编号（如 `S2-1001-0001`），不涉及任何真实个人姓名、学号、校园卡号或轨迹隐私。
 - **模型局限**：当前模型采用离散 1 分钟步长与均匀随机选座，未考虑靠窗/插座等空间偏好、结伴选座及物理步行耗时，结论仅反映给定假设下的策略相对规律，不能直接等同于真实校园实测值。
+
+
+## 7. 样例可视化与界面运行截图
+- **交互系统实时对比界面**：`../docs/screenshots/01_live_compare.png`
+- **跨场景多策略利用率对比图**：`../results/charts/bar_utilization_rate.png`
+- **高需求场景 S3 · P3 时间序列图**：`../results/charts/timeseries_S3_P3.png`
+- **暂离保留期限敏感性曲线**：`../results/charts/sensitivity_utilization_rate.png`
+- **P3 二维参数调优热力图**：`../results/charts/p3_tuning_utilization_rate.png`
+- **极端到达率压力测试曲线**：`../results/charts/stress_utilization_rate.png`

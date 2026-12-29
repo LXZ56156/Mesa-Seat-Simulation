@@ -387,6 +387,7 @@ def _build_results_zip_bytes() -> bytes:
             "summary_paired.csv",
             "summary_sensitivity.csv",
             "summary_p3_tuning.csv",
+            "summary_stress.csv",
             "evaluation_report.json",
         ):
             fpath = RESULTS_ROOT / fname
@@ -406,6 +407,7 @@ def _render_batch_evaluation_tab() -> None:
     paired_csv = RESULTS_ROOT / "summary_paired.csv"
     sens_csv = RESULTS_ROOT / "summary_sensitivity.csv"
     p3_csv = RESULTS_ROOT / "summary_p3_tuning.csv"
+    stress_csv = RESULTS_ROOT / "summary_stress.csv"
 
     if not desc_csv.exists():
         st.info("尚未检测到正式批量实验汇总文件。请在终端运行 `python train.py` 和 `python evaluate.py` 生成完整 240 次实验结果。")
@@ -536,6 +538,9 @@ def _render_batch_evaluation_tab() -> None:
             ("sensitivity_hold_expired_students.png", "暂离保留期限敏感性曲线 — 暂离失座人数"),
             ("p3_tuning_utilization_rate.png", "P3 二维参数调优热力图 — 实际座位利用率（暂离期限 × 签到宽限）"),
             ("p3_tuning_student_abandonment_rate.png", "P3 二维参数调优热力图 — 学生放弃率（暂离期限 × 签到宽限）"),
+            ("stress_utilization_rate.png", "极端到达率压力测试 — 实际座位利用率抗压曲线（0.5×~2.5×）"),
+            ("stress_average_waiting_time.png", "极端到达率压力测试 — 平均首次等待时间拐点曲线"),
+            ("stress_student_abandonment_rate.png", "极端到达率压力测试 — 学生放弃率崩溃曲线"),
         )
         available = [(f, c) for f, c in all_charts if (charts_dir / f).exists()]
         if available:
@@ -548,6 +553,11 @@ def _render_batch_evaluation_tab() -> None:
         p3_df = pd.read_csv(p3_csv)
         st.markdown("**P3 组合策略二维参数调优明细（暂离期限 × 预约签到宽限期，S3 场景）**")
         st.dataframe(p3_df, width="stretch", hide_index=True)
+
+    if stress_csv.exists():
+        stress_df = pd.read_csv(stress_csv)
+        st.markdown("**极端到达率压力测试数据（0.5×～2.5×，P0 vs P1 vs P3）**")
+        st.dataframe(stress_df, width="stretch", hide_index=True)
 
     if sens_csv.exists():
         sens_df = pd.read_csv(sens_csv)
@@ -604,6 +614,11 @@ def _render_history_tab() -> None:
         for child in sorted(p3_root.iterdir()):
             if child.is_dir() and (child / "manifest.json").exists():
                 stores.append((f"P3调优 / {child.name}", child))
+    stress_root = RESULTS_ROOT / "stress"
+    if stress_root.exists():
+        for child in sorted(stress_root.iterdir()):
+            if child.is_dir() and (child / "manifest.json").exists():
+                stores.append((f"压力测试 / {child.name}", child))
 
     if not stores:
         st.info("本地暂无历史实验记录。请在左侧勾选「保存记录到本地历史」后运行仿真，或运行 `python train.py`。")
@@ -776,8 +791,25 @@ def main() -> None:
             save_local = st.checkbox("保存实验记录到本地历史", value=True)
             submitted = st.form_submit_button("开始仿真并对比", type="primary", width="stretch")
 
+        with st.expander("异常输入自检（答辩演示）", expanded=False):
+            st.caption("一键注入 5 类非法参数，验证系统边界校验与友好错误提示（不崩溃）：")
+            demo_presets = {
+                "空策略集合": dict(rows=6, columns=10, T=180, L=360, seed=1001, strategies=[], holding_limit=20, max_locks=30, grace_minutes=10, absence_prob=0.018, reserve_prob=0.40, no_show_prob=0.15, delay_prob=0.15),
+                "越界行数/列数 (0×10)": dict(rows=0, columns=10, T=180, L=360, seed=1001, strategies=["P0"], holding_limit=20, max_locks=30, grace_minutes=10, absence_prob=0.018, reserve_prob=0.40, no_show_prob=0.15, delay_prob=0.15),
+                "非法概率 (1.5)": dict(rows=6, columns=10, T=180, L=360, seed=1001, strategies=["P0"], holding_limit=20, max_locks=30, grace_minutes=10, absence_prob=1.5, reserve_prob=0.40, no_show_prob=0.15, delay_prob=0.15),
+                "负暂离限时 (-5)": dict(rows=6, columns=10, T=180, L=360, seed=1001, strategies=["P1"], holding_limit=-5, max_locks=30, grace_minutes=10, absence_prob=0.018, reserve_prob=0.40, no_show_prob=0.15, delay_prob=0.15),
+                "越界锁座数 (999>60)": dict(rows=6, columns=10, T=180, L=360, seed=1001, strategies=["P3"], holding_limit=20, max_locks=999, grace_minutes=10, absence_prob=0.018, reserve_prob=0.40, no_show_prob=0.15, delay_prob=0.15),
+            }
+            for label, params in demo_presets.items():
+                if st.button(f"触发：{label}", key=f"demo_err_{label}", width="stretch"):
+                    st.session_state["demo_validation_errors"] = (label, validate_ui_inputs(**params))
+
     # ===================== 2. 错误提示区 =====================
     error_box = st.container()
+    if "demo_validation_errors" in st.session_state and not submitted:
+        demo_label, demo_errs = st.session_state.pop("demo_validation_errors")
+        with error_box:
+            st.error(f"【异常自检 · {demo_label}】参数校验已拦截：\n" + "\n".join(f"- {e}" for e in demo_errs))
     if submitted:
         errors = validate_ui_inputs(
             rows=int(rows),

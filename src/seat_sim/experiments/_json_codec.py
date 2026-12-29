@@ -79,9 +79,11 @@ def _decode(value, cls):
 
 
 def pack(kind, value):
-    envelope = dict(format="seat-sim-experiment", schema_version=1, kind=kind, payload=_encode(value))
-    envelope["payload_sha256"] = digest(canonical(envelope))
-    return canonical(envelope)
+    kind_bytes = canonical(kind)
+    payload_bytes = canonical(_encode(value))
+    body = b'{"format":"seat-sim-experiment","kind":' + kind_bytes + b',"payload":' + payload_bytes + b',"schema_version":1}'
+    sha = digest(body).encode("ascii")
+    return b'{"format":"seat-sim-experiment","kind":' + kind_bytes + b',"payload":' + payload_bytes + b',"payload_sha256":"' + sha + b'","schema_version":1}'
 
 
 def _unique(pairs):
@@ -102,10 +104,12 @@ def unpack(raw, kind, cls):
             raise PersistenceError("不支持的 schema_version")
         if obj["kind"] != kind or obj["format"] != "seat-sim-experiment":
             raise PersistenceError("文件类型不匹配")
-        if obj.pop("payload_sha256") != digest(canonical(obj)):
-            raise PersistenceError("SHA-256 不匹配")
+        # 快速路径：直接校验解码后的规范化字节与原文是否逐字节一致（等价覆盖 SHA-256、规范化与无损还原）
         result = _decode(obj["payload"], cls)
         if pack(kind, result) != raw:
+            sha = obj.pop("payload_sha256")
+            if sha != digest(canonical(obj)):
+                raise PersistenceError("SHA-256 不匹配")
             raise PersistenceError("文件内容未规范化或无法无损还原")
         return result
     except (TypeError, ValueError, KeyError, OverflowError) as exc:

@@ -1,5 +1,7 @@
 """P0 单座位状态。变更返回新记录，由自习室统一提交。"""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, replace
 from enum import StrEnum
 

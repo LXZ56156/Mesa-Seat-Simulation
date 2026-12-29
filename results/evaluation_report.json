@@ -80,5 +80,20 @@
       "results\\charts\\p3_tuning_utilization_rate.png",
       "results\\charts\\p3_tuning_student_abandonment_rate.png"
     ]
+  },
+  "stress": {
+    "multipliers": [
+      0.5,
+      1.0,
+      1.5,
+      2.0,
+      2.5
+    ],
+    "rows": 45,
+    "charts": [
+      "results\\charts\\stress_utilization_rate.png",
+      "results\\charts\\stress_average_waiting_time.png",
+      "results\\charts\\stress_student_abandonment_rate.png"
+    ]
   }
 }

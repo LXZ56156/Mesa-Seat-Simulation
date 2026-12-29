@@ -13,6 +13,7 @@ import argparse
 import csv
 import json
 import logging
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -30,8 +31,10 @@ from seat_sim.experiments.sensitivity import (
     DEFAULT_HOLDING_LIMITS,
     DEFAULT_P3_GRACE_GRID,
     DEFAULT_P3_HOLDING_GRID,
+    DEFAULT_STRESS_MULTIPLIERS,
     run_holding_sensitivity,
     run_p3_2d_tuning,
+    run_stress_test,
 )
 
 
@@ -119,16 +122,17 @@ def export_data_samples(batch, sample_dir: Path, logger: logging.Logger) -> None
     logger.info("已导出样例数据至 %s", sample_dir)
 
 
-def run_main_experiment(config_path: Path, out_dir: Path, logger: logging.Logger):
-    """加载主配置并通过 ExperimentStore 运行全部槽位（支持续跑）。"""
+def run_main_experiment(config_path: Path, out_dir: Path, logger: logging.Logger, *, workers: int = 1):
+    """加载主配置并通过 ExperimentStore 运行全部槽位（支持续跑与多核并行）。"""
     cfg = load_config(config_path)
     total_slots = len(cfg.scenarios) * len(cfg.seeds)
     logger.info(
-        "开始主实验 %s：场景策略组合=%d，随机种子=%d，总槽位=%d",
+        "开始主实验 %s：场景策略组合=%d，随机种子=%d，总槽位=%d，并行进程=%d",
         cfg.experiment_id,
         len(cfg.scenarios),
         len(cfg.seeds),
         total_slots,
+        workers,
     )
     t0 = time.perf_counter()
     if (out_dir / "manifest.json").exists():
@@ -139,8 +143,8 @@ def run_main_experiment(config_path: Path, out_dir: Path, logger: logging.Logger
     else:
         store = ExperimentStore.create(out_dir, cfg)
         logger.info("已创建实验库，开始批量执行 %d 次仿真：%s", total_slots, out_dir)
-        batch = run_batch(cfg)
-        manifest = store.save_batch(batch, expected_revision=0)
+        batch = run_batch(cfg, workers=workers)
+        manifest = store.save_batch(batch, expected_revision=0, workers=workers)
     elapsed = time.perf_counter() - t0
     ok_count = sum(1 for a in manifest.attempts if a.sha256 is not None and a.status in ("SUCCESS", "COMPLETED", "success", "completed"))
     logger.info(
@@ -169,9 +173,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("main", "sensitivity", "p3_tuning", "all"),
+        choices=("main", "sensitivity", "p3_tuning", "stress", "all"),
         default="all",
-        help="运行模式：main=240次主实验，sensitivity=暂离期限敏感性，p3_tuning=P3二维参数调优，all=全部运行",
+        help="运行模式：main=240次主实验，sensitivity=暂离期限敏感性，p3_tuning=P3二维参数调优，stress=极端压力测试，all=全部运行",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=max(1, min(os.cpu_count() or 4, 8)),
+        help="多进程并行工作进程数（默认自动取 CPU 核数上限 8）",
     )
     parser.add_argument(
         "--holding-limits",
@@ -200,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.mode in ("main", "all"):
-        _store, batch = run_main_experiment(args.config, args.out / "main", logger)
+        _store, batch = run_main_experiment(args.config, args.out / "main", logger, workers=args.workers)
         export_data_samples(batch, ROOT / "data_sample", logger)
 
     if args.mode in ("sensitivity", "all"):
@@ -212,7 +222,7 @@ def main(argv: list[str] | None = None) -> int:
             logger.error("敏感性参数错误：%s", exc)
             return 1
 
-        logger.info("开始暂离保留期限敏感性实验：策略=%s，水平=%s", args.strategy, limits)
+        logger.info("开始暂离保留期限敏感性实验：策略=%s，水平=%s，并行进程=%d", args.strategy, limits, args.workers)
         t0 = time.perf_counter()
         levels = run_holding_sensitivity(
             cfg,
@@ -221,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
             scenario_ids=("S2", "S3"),
             strategy_id=args.strategy,
             persist=True,
+            workers=args.workers,
         )
         logger.info(
             "敏感性实验完成：共 %d 个水平，耗时=%.2fs",
@@ -230,9 +241,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.mode in ("p3_tuning", "all"):
         logger.info(
-            "开始 P3 二维参数调优实验：holding=%s，grace=%s（S3 × 10 种子）",
+            "开始 P3 二维参数调优实验：holding=%s，grace=%s（S3 × 10 种子，并行进程=%d）",
             DEFAULT_P3_HOLDING_GRID,
             DEFAULT_P3_GRACE_GRID,
+            args.workers,
         )
         t0 = time.perf_counter()
         cells = run_p3_2d_tuning(
@@ -243,10 +255,33 @@ def main(argv: list[str] | None = None) -> int:
             scenario_id="S3",
             max_seeds=10,
             persist=True,
+            workers=args.workers,
         )
         logger.info(
             "P3 二维参数调优完成：共 %d 个网格点，耗时=%.2fs",
             len(cells),
+            time.perf_counter() - t0,
+        )
+
+    if args.mode in ("stress", "all"):
+        logger.info(
+            "开始极端到达率压力测试：倍率=%s（P0/P1/P3 × 10 种子，并行进程=%d）",
+            DEFAULT_STRESS_MULTIPLIERS,
+            args.workers,
+        )
+        t0 = time.perf_counter()
+        stress_levels = run_stress_test(
+            cfg,
+            args.out / "stress",
+            multipliers=DEFAULT_STRESS_MULTIPLIERS,
+            strategies=("P0", "P1", "P3"),
+            max_seeds=10,
+            persist=True,
+            workers=args.workers,
+        )
+        logger.info(
+            "极端压力测试完成：共 %d 个负荷水平，耗时=%.2fs",
+            len(stress_levels),
             time.perf_counter() - t0,
         )
 

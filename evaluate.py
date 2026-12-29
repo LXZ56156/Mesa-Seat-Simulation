@@ -28,6 +28,7 @@ from seat_sim.analysis.charts import (
     plot_sensitivity_curve,
     plot_strategy_boxplot,
     plot_strategy_comparison_bar,
+    plot_stress_curve,
     save_figure,
 )
 from seat_sim.analysis.collector import RunData
@@ -455,6 +456,75 @@ def evaluate_p3_tuning(
     }
 
 
+def evaluate_stress(stress_dir: Path, out_dir: Path, *, verify_full: bool = False) -> dict[str, object] | None:
+    """评估极端到达率压力测试（0.5x~2.5x）并绘制 P0/P1/P3 抗压拐点曲线。"""
+    if not stress_dir.exists():
+        return None
+
+    level_dirs = sorted(
+        (p for p in stress_dir.iterdir() if p.is_dir() and p.name.startswith("load_") and (p / "manifest.json").exists()),
+        key=lambda p: float(p.name.removeprefix("load_").removesuffix("x").replace("_", ".")),
+    )
+    if not level_dirs:
+        return None
+
+    target_metrics = (
+        MetricKey("utilization_rate", "main", "ratio", "V1.2"),
+        MetricKey("average_waiting_time", "main", "minutes", "V1.2"),
+        MetricKey("student_abandonment_rate", "main", "student_ratio", "V1.2"),
+    )
+    multipliers: list[float] = []
+    rows: list[dict[str, object]] = []
+    curve_data: dict[str, dict[str, tuple[list[float], list[float]]]] = {m.name: {} for m in target_metrics}
+
+    for ldir in level_dirs:
+        mult = float(ldir.name.removeprefix("load_").removesuffix("x").replace("_", "."))
+        multipliers.append(mult)
+        if verify_full:
+            store = ExperimentStore.open(ldir)
+            batch = store.load_batch()
+            lcfg, lplan, lrecords = store.config, batch.plan, batch.records
+        else:
+            lcfg, lplan, lrecords, _ = _load_store_fast(ldir)
+        for metric in target_metrics:
+            sums = summarize_runs(lrecords, metric, plan=lplan, confidence_level=lcfg.confidence_level)
+            for s in sums:
+                mean_v = s.mean if s.mean is not None else 0.0
+                std_v = s.std if s.std is not None else 0.0
+                rows.append({
+                    "load_multiplier": mult,
+                    "scenario_id": s.group.scenario_id,
+                    "strategy_id": s.group.strategy_id,
+                    "metric": metric.name,
+                    "n": s.n,
+                    "mean": round(mean_v, 6),
+                    "std": round(std_v, 6),
+                })
+                means, stds = curve_data[metric.name].setdefault(s.group.strategy_id, ([], []))
+                means.append(mean_v)
+                stds.append(std_v)
+
+    _write_csv(
+        out_dir / "summary_stress.csv",
+        ["load_multiplier", "scenario_id", "strategy_id", "metric", "n", "mean", "std"],
+        rows,
+    )
+
+    charts_dir = out_dir / "charts"
+    charts: list[str] = []
+    for metric in target_metrics:
+        label, is_pct = METRIC_LABELS.get(metric.name, (metric.name, False))
+        fig = plot_stress_curve(
+            multipliers,
+            curve_data[metric.name],
+            metric_label=label,
+            as_percent=is_pct,
+        )
+        charts.append(str(save_figure(fig, charts_dir / f"stress_{metric.name}.png")))
+
+    return {"multipliers": multipliers, "rows": len(rows), "charts": charts}
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="自习室仿真实验独立评估与图表生成")
     parser.add_argument("--results", type=Path, default=ROOT / "results", help="结果根目录")
@@ -492,6 +562,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if p3_report is not None:
         report["p3_tuning"] = p3_report
+
+    stress_report = evaluate_stress(args.results / "stress", args.results, verify_full=args.verify_full)
+    if stress_report is not None:
+        report["stress"] = stress_report
 
     report_path = args.results / "evaluation_report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

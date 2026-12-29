@@ -1,6 +1,7 @@
 """串行多策略实验运行器。运行选择和统计口径沿用已验收的分析模块。"""
 
 from collections.abc import Callable, Iterable, Mapping
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from time import perf_counter_ns
 from types import MappingProxyType
@@ -175,9 +176,21 @@ class BatchResult:
         return tuple(outcome.record for outcome in self.outcomes)
 
 
+def _run_pair_group(items: tuple[tuple[ScenarioConfig, ExpectedSlot], ...]) -> list[tuple[str, RunOutcome]]:
+    """多进程工作函数：按同一 pair_key 顺序执行各策略槽位，严格复用同一份外生需求。"""
+    shared_replay: RunOutcome | None = None
+    group_results: list[tuple[str, RunOutcome]] = []
+    for scenario, slot in items:
+        outcome = run_one(scenario, slot, run_id=slot.selected_run_id, _replay=shared_replay)
+        group_results.append((slot.slot_id, outcome))
+        if shared_replay is None and outcome.arrivals is not None and outcome.demand_digest is not None:
+            shared_replay = outcome
+    return group_results
+
+
 def run_batch(config: ExperimentConfig, *, slot_ids: Iterable[str] | None = None,
-              clock_ns: Callable[[], int] = perf_counter_ns) -> BatchResult:
-    """先指定全部首跑编号再串行执行。未请求的槽位仍保留在计划中。"""
+              clock_ns: Callable[[], int] = perf_counter_ns, workers: int = 1) -> BatchResult:
+    """先指定全部首跑编号再执行（支持 workers > 1 按配对组多进程并行）。未请求的槽位仍保留在计划中。"""
     config = validate_config(config)
     plan = build_plan(config)
     available = {slot.slot_id for slot in plan.slots}
@@ -185,21 +198,39 @@ def run_batch(config: ExperimentConfig, *, slot_ids: Iterable[str] | None = None
     requested = set(targets)
     if len(requested) != len(targets) or not requested <= available:
         raise ValueError("请求了重复或计划外槽位")
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers 必须为正整数")
     slots = tuple(replace(s, selected_run_id=str(uuid4())) if s.slot_id in requested else s
                   for s in plan.slots)
     selected_plan = replace(plan, slots=slots)
     scenarios = {(s.scenario_id, s.strategy_id): s for s in config.scenarios}
+
+    active_slots = [slot for slot in slots if slot.selected_run_id is not None]
+    if workers > 1 and clock_ns is perf_counter_ns and len(active_slots) > 1:
+        groups: dict[PairKey, list[tuple[ScenarioConfig, ExpectedSlot]]] = {}
+        for slot in active_slots:
+            groups.setdefault(slot.pair_key, []).append(
+                (scenarios[slot.pair_key.scenario_id, slot.strategy_id], slot)
+            )
+        if len(groups) > 1:
+            by_slot: dict[str, RunOutcome] = {}
+            max_w = min(workers, len(groups))
+            with ProcessPoolExecutor(max_workers=max_w) as pool:
+                for group_out in pool.map(_run_pair_group, (tuple(v) for v in groups.values())):
+                    for sid, out in group_out:
+                        by_slot[sid] = out
+            return BatchResult(config, selected_plan, tuple(by_slot[s.slot_id] for s in active_slots))
+
     # 同一配对身份只生成一次成功的外生需求，后续策略重放不可变元组。
     shared = {}
     outcomes = []
-    for slot in slots:
-        if slot.selected_run_id is not None:
-            scenario = scenarios[slot.pair_key.scenario_id, slot.strategy_id]
-            outcome = run_one(scenario, slot, run_id=slot.selected_run_id, clock_ns=clock_ns,
-                              _replay=shared.get(slot.pair_key))
-            outcomes.append(outcome)
-            if outcome.arrivals is not None and outcome.demand_digest is not None:
-                shared.setdefault(slot.pair_key, outcome)
+    for slot in active_slots:
+        scenario = scenarios[slot.pair_key.scenario_id, slot.strategy_id]
+        outcome = run_one(scenario, slot, run_id=slot.selected_run_id, clock_ns=clock_ns,
+                          _replay=shared.get(slot.pair_key))
+        outcomes.append(outcome)
+        if outcome.arrivals is not None and outcome.demand_digest is not None:
+            shared.setdefault(slot.pair_key, outcome)
     return BatchResult(config, selected_plan, tuple(outcomes))
 
 

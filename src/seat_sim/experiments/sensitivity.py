@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from math import floor
 from pathlib import Path
 
 from ..analysis.descriptive import DescriptiveSummary, MetricKey, summarize_runs
-from ..config import ExperimentConfig, ScenarioConfig, validate_config
+from ..config import DemandSpec, ExperimentConfig, Period, ScenarioConfig, validate_config
 from .persistence import ExperimentStore
 from .runner import BatchResult, run_batch
 
@@ -67,6 +68,7 @@ def run_holding_sensitivity(
     scenario_ids: tuple[str, ...] = ("S2", "S3"),
     strategy_id: str = "P1",
     persist: bool = True,
+    workers: int = 1,
 ) -> tuple[SensitivityLevelResult, ...]:
     """依次运行不同暂离保留期限水平的敏感性实验，并可选持久化到本地实验库。"""
     root = Path(output_root)
@@ -86,10 +88,10 @@ def run_holding_sensitivity(
                 batch = store.load_batch()
             else:
                 store = ExperimentStore.create(level_dir, cfg)
-                batch = run_batch(cfg)
-                store.save_batch(batch, expected_revision=0)
+                batch = run_batch(cfg, workers=workers)
+                store.save_batch(batch, expected_revision=0, workers=workers)
         else:
-            batch = run_batch(cfg)
+            batch = run_batch(cfg, workers=workers)
 
         summaries = {
             metric: summarize_runs(
@@ -170,6 +172,7 @@ def run_p3_2d_tuning(
     scenario_id: str = "S3",
     max_seeds: int = 10,
     persist: bool = True,
+    workers: int = 1,
 ) -> tuple[P3TuningCellResult, ...]:
     """执行 P3 策略（暂离保留期限 × 预约签到宽限期）二维网格调优实验。"""
     root = Path(output_root)
@@ -191,10 +194,10 @@ def run_p3_2d_tuning(
                     batch = store.load_batch()
                 else:
                     store = ExperimentStore.create(cell_dir, cfg)
-                    batch = run_batch(cfg)
-                    store.save_batch(batch, expected_revision=0)
+                    batch = run_batch(cfg, workers=workers)
+                    store.save_batch(batch, expected_revision=0, workers=workers)
             else:
-                batch = run_batch(cfg)
+                batch = run_batch(cfg, workers=workers)
 
             summaries = {
                 metric: summarize_runs(
@@ -214,4 +217,149 @@ def run_p3_2d_tuning(
                     summaries=summaries,
                 )
             )
+    return tuple(results)
+
+
+DEFAULT_STRESS_MULTIPLIERS: tuple[float, ...] = (0.5, 1.0, 1.5, 2.0, 2.5)
+
+
+@dataclass(frozen=True, slots=True)
+class StressLevelResult:
+    """单个到达率负荷倍率下的压力测试结果。"""
+
+    load_multiplier: float
+    store_dir: Path
+    batch: BatchResult
+    summaries: dict[MetricKey, tuple[DescriptiveSummary, ...]]
+
+
+def _scale_arrival_counts(counts: tuple[tuple[int, int], ...], multiplier: float) -> tuple[tuple[int, int], ...]:
+    """按精确线性插值缩放离散到达人数分布，保持期望到达率严格等于 multiplier × 原期望。"""
+    if multiplier <= 0:
+        raise ValueError("load_multiplier 必须为正数")
+    if abs(multiplier - 1.0) < 1e-9:
+        return counts
+    scaled: dict[int, int] = {}
+    for k, w in counts:
+        if k == 0:
+            scaled[0] = scaled.get(0, 0) + w * 10
+        else:
+            val = k * multiplier
+            lo = floor(val)
+            frac = val - lo
+            w_hi = round(frac * 10)
+            w_lo = 10 - w_hi
+            if w_lo > 0:
+                scaled[lo] = scaled.get(lo, 0) + w * w_lo
+            if w_hi > 0:
+                scaled[lo + 1] = scaled.get(lo + 1, 0) + w * w_hi
+    return tuple((k, v) for k, v in sorted(scaled.items()) if v > 0)
+
+
+def build_stress_config(
+    base_config: ExperimentConfig,
+    *,
+    base_scenario_id: str = "S2",
+    strategies: tuple[str, ...] = ("P0", "P1", "P3"),
+    load_multiplier: float = 1.5,
+    max_seeds: int = 10,
+) -> ExperimentConfig:
+    """构造单档极端到达率压力测试配置（以 S2 为基准按倍率缩放到达流）。"""
+    if load_multiplier <= 0:
+        raise ValueError("load_multiplier 必须为正数")
+    tag = str(load_multiplier).replace(".", "_")
+    selected: list[ScenarioConfig] = []
+    for sid in strategies:
+        scene = next(
+            (s for s in base_config.scenarios if s.scenario_id == base_scenario_id and s.strategy_id == sid),
+            None,
+        )
+        if scene is None:
+            raise ValueError(f"未找到基准场景 {base_scenario_id} 策略 {sid}")
+        new_periods = tuple(
+            Period(start=p.start, end=p.end, counts=_scale_arrival_counts(p.counts, load_multiplier))
+            for p in scene.demand.periods
+        )
+        new_demand = DemandSpec(
+            periods=new_periods,
+            study_duration=scene.demand.study_duration,
+            patience_minutes=scene.demand.patience_minutes,
+        )
+        selected.append(
+            replace(
+                scene,
+                scenario_id=f"STRESS_{tag}x",
+                demand=new_demand,
+                L=max(scene.L, 480),
+                source=f"压力测试({base_scenario_id} 到达率 ×{load_multiplier:.1f})",
+            )
+        )
+
+    seeds = base_config.seeds[:max_seeds] if max_seeds > 0 else base_config.seeds
+    return validate_config(
+        ExperimentConfig(
+            experiment_id=f"exp-stress-load-{tag}x",
+            comparison_id=f"cmp-stress-load-{tag}x",
+            purpose="sensitivity",
+            scenarios=tuple(selected),
+            seeds=seeds,
+            metrics=base_config.metrics,
+            confidence_level=base_config.confidence_level,
+        )
+    )
+
+
+def run_stress_test(
+    base_config: ExperimentConfig,
+    output_root: str | Path,
+    *,
+    multipliers: tuple[float, ...] = DEFAULT_STRESS_MULTIPLIERS,
+    base_scenario_id: str = "S2",
+    strategies: tuple[str, ...] = ("P0", "P1", "P3"),
+    max_seeds: int = 10,
+    persist: bool = True,
+    workers: int = 1,
+) -> tuple[StressLevelResult, ...]:
+    """执行到达率压力测试（0.5x~2.5x），量化 P0/P1/P3 的抗压上限与拥堵崩溃拐点。"""
+    root = Path(output_root)
+    results: list[StressLevelResult] = []
+    for mult in multipliers:
+        cfg = build_stress_config(
+            base_config,
+            base_scenario_id=base_scenario_id,
+            strategies=strategies,
+            load_multiplier=mult,
+            max_seeds=max_seeds,
+        )
+        tag = str(mult).replace(".", "_")
+        level_dir = root / f"load_{tag}x"
+        if persist:
+            if (level_dir / "manifest.json").exists():
+                store = ExperimentStore.open(level_dir, expected_config=cfg)
+                store.resume()
+                batch = store.load_batch()
+            else:
+                store = ExperimentStore.create(level_dir, cfg)
+                batch = run_batch(cfg, workers=workers)
+                store.save_batch(batch, expected_revision=0, workers=workers)
+        else:
+            batch = run_batch(cfg, workers=workers)
+
+        summaries = {
+            metric: summarize_runs(
+                batch.records,
+                metric,
+                plan=batch.plan,
+                confidence_level=cfg.confidence_level,
+            )
+            for metric in cfg.metrics
+        }
+        results.append(
+            StressLevelResult(
+                load_multiplier=mult,
+                store_dir=level_dir,
+                batch=batch,
+                summaries=summaries,
+            )
+        )
     return tuple(results)

@@ -8,13 +8,13 @@ $venvPython = Join-Path $PSScriptRoot ".venv\Scripts\python.exe"
 $venvStreamlit = Join-Path $PSScriptRoot ".venv\Scripts\streamlit.exe"
 
 if (-not (Test-Path $venvPython)) {
-    Write-Host "[1/3] 未检测到 .venv，正在查找 Python >= 3.14..." -ForegroundColor Yellow
+    Write-Host "[1/3] 未检测到 .venv，正在查找 Python >= 3.12..." -ForegroundColor Yellow
     if (Get-Command uv -ErrorAction SilentlyContinue) {
-        uv venv .venv --python 3.14
+        uv venv .venv --python 3.12
     } else {
         $pyVer = & python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null
-        if (-not $pyVer -or ([version]$pyVer -lt [version]"3.14")) {
-            Write-Host "错误：当前系统 Python 版本 ($pyVer) 低于 3.14，核心模块使用了 PEP 649 语法。请先安装 Python 3.14+ 或 uv。" -ForegroundColor Red
+        if (-not $pyVer -or ([version]$pyVer -lt [version]"3.12")) {
+            Write-Host "错误：当前系统 Python 版本 ($pyVer) 低于 3.12，请先安装 Python 3.12+ 或 uv。" -ForegroundColor Red
             exit 1
         }
         python -m venv .venv

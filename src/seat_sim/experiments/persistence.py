@@ -3,6 +3,7 @@
 import os
 import platform
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -168,6 +169,14 @@ def _check_manifest(m, base):
         raise PersistenceError("正式选择与运行历史不一致")
 
 
+def _stage_one_worker(task: tuple[Path, Attempt, runner.RunOutcome]) -> Attempt:
+    """多进程持久化工作函数：并行编码并原子写入单个 attempt JSON 文件。"""
+    target_path, a, out = task
+    raw = pack("attempt", out)
+    _atomic(target_path, raw, "attempt", runner.RunOutcome)
+    return replace(a, status=_status(out), sha256=digest(raw), size=len(raw))
+
+
 class ExperimentStore:
     def __init__(self, root, config):
         self.root = Path(root)
@@ -295,7 +304,7 @@ class ExperimentStore:
         _atomic(self._path(a.run_id), raw, "attempt", runner.RunOutcome)
         return replace(a, status=_status(out), sha256=digest(raw), size=len(raw))
 
-    def save_batch(self, batch, expected_revision):
+    def save_batch(self, batch, expected_revision, *, workers: int = 1):
         with _writer(self.root):
             m = self.verify()
             if batch.config != self.config:
@@ -326,11 +335,24 @@ class ExperimentStore:
             reserved = {a.run_id for a in m.attempts}
             unresolved = {a.slot_id for a in m.attempts if not a.sha256}
             entries = list(m.attempts)
-            for out in batch.outcomes[len(committed):]:
-                if out.record.identity.run_id in reserved or out.record.slot_id in unresolved:
-                    raise PersistenceError("导入与已有运行登记冲突，请使用恢复或重试入口")
-                a = Attempt(out.record.slot_id, out.record.identity.run_id, "RUNNING")
-                entries.append(self._stage(a, out, shared))
+            pending_outcomes = batch.outcomes[len(committed):]
+            if workers > 1 and len(pending_outcomes) >= 4:
+                tasks: list[tuple[Path, Attempt, runner.RunOutcome]] = []
+                for out in pending_outcomes:
+                    if out.record.identity.run_id in reserved or out.record.slot_id in unresolved:
+                        raise PersistenceError("导入与已有运行登记冲突，请使用恢复或重试入口")
+                    a = Attempt(out.record.slot_id, out.record.identity.run_id, "RUNNING")
+                    self._validate(a, out, shared)
+                    tasks.append((self._path(a.run_id), a, out))
+                max_w = min(workers, len(tasks))
+                with ProcessPoolExecutor(max_workers=max_w) as pool:
+                    entries.extend(pool.map(_stage_one_worker, tasks))
+            else:
+                for out in pending_outcomes:
+                    if out.record.identity.run_id in reserved or out.record.slot_id in unresolved:
+                        raise PersistenceError("导入与已有运行登记冲突，请使用恢复或重试入口")
+                    a = Attempt(out.record.slot_id, out.record.identity.run_id, "RUNNING")
+                    entries.append(self._stage(a, out, shared))
             return self._commit(updated, attempts=tuple(entries))
 
     def select_run(self, slot_id, run_id, reason):

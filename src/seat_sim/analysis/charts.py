@@ -402,3 +402,36 @@ def plot_p3_tuning_heatmap(
         suffix = f"（{baseline_label}: {bfmt}）"
     ax.set_title(title or f"场景 S3 · P3 组合策略二维参数调优 — {metric_label}{suffix}")
     return fig
+
+
+def plot_stress_curve(
+    multipliers: Sequence[float],
+    series_by_strategy: Mapping[str, tuple[Sequence[float], Sequence[float]]],
+    *,
+    metric_label: str,
+    as_percent: bool = False,
+    title: str | None = None,
+) -> Figure:
+    """绘制极端到达率压力测试曲线（不同负荷倍率下 P0/P1/P3 抗压与崩溃拐点对比）。"""
+    configure_chinese_font()
+    scale = 100.0 if as_percent else 1.0
+
+    fig, ax = plt.subplots(figsize=(8.8, 4.8), layout="constrained")
+    x = np.array(multipliers, dtype=float)
+    for sid in STRATEGY_ORDER:
+        if sid not in series_by_strategy:
+            continue
+        means, stds = series_by_strategy[sid]
+        color = STRATEGY_COLORS.get(sid, "#2563eb")
+        y = np.array(means, dtype=float) * scale
+        err = np.array(stds, dtype=float) * scale
+        ax.plot(x, y, marker="o", linewidth=2.2, color=color, label=STRATEGY_LABELS.get(sid, sid))
+        ax.fill_between(x, np.maximum(0.0, y - err), y + err, color=color, alpha=0.14)
+
+    ax.set_xticks(multipliers, [f"{m:.1f}×" for m in multipliers])
+    ax.set_xlabel("到达率负荷倍率 (相对 S2 常规高峰基准)")
+    ax.set_ylabel(f"{metric_label} (%)" if as_percent else metric_label)
+    ax.set_title(title or f"极端到达率压力测试（抗压拐点分析）— {metric_label}")
+    ax.legend(loc="best", fontsize=9)
+    ax.grid(True, linestyle=":", alpha=0.55)
+    return fig

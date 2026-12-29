@@ -228,3 +228,67 @@ def test_snapshot_playback_and_p3_tuning_helpers(tmp_path: Path):
     assert h_cfg.scenarios[0].holding_limit_minutes == 10
     reloaded_data = ui_app._fast_load_single_run_data(cells[0].store_dir, h_recs[0].identity.run_id)
     assert reloaded_data is not None and len(reloaded_data.intervals) > 0
+
+
+def test_parallel_batch_equivalence_and_stress_test(tmp_path: Path):
+    """验证多进程并行 run_batch/save_batch 与串行结果完全一致，并验证压力测试模块。"""
+    from seat_sim.analysis.charts import plot_stress_curve
+    from seat_sim.experiments.persistence import ExperimentStore
+    from seat_sim.experiments.sensitivity import build_stress_config, run_stress_test
+
+    cfg = ui_app.build_ui_experiment_config(
+        scenario_preset="S2",
+        strategies=["P0", "P1", "P3"],
+        rows=3,
+        columns=4,
+        T=25,
+        L=40,
+        seeds=(401, 402, 403, 404),
+        holding_limit=15,
+        max_locks=6,
+        grace_minutes=5,
+        absence_prob=0.02,
+        reserve_prob=0.35,
+        no_show_prob=0.15,
+        delay_prob=0.15,
+    )
+    seq_batch = run_batch(cfg, workers=1)
+    par_batch = run_batch(cfg, workers=2)
+    assert len(seq_batch.outcomes) == len(par_batch.outcomes) == 12
+    for o_seq, o_par in zip(seq_batch.outcomes, par_batch.outcomes, strict=True):
+        assert o_seq.record.identity.scenario_id == o_par.record.identity.scenario_id
+        assert o_seq.record.identity.strategy_id == o_par.record.identity.strategy_id
+        assert o_seq.record.identity.seed == o_par.record.identity.seed
+        assert o_seq.demand_digest == o_par.demand_digest
+        assert o_seq.record.metrics is not None and o_par.record.metrics is not None
+        assert o_seq.record.metrics.main == o_par.record.metrics.main
+
+    # 验证多进程并行 save_batch 后 ExperimentStore.open() 全量校验通过
+    store = ExperimentStore.create(tmp_path / "par_store", cfg)
+    manifest = store.save_batch(par_batch, expected_revision=0, workers=2)
+    assert manifest.revision == 1
+    reopened = ExperimentStore.open(tmp_path / "par_store", expected_config=cfg)
+    assert len(reopened.load_batch().outcomes) == 12
+
+    # 验证压力测试构建、执行与绘图
+    s_cfg = build_stress_config(cfg, base_scenario_id="S2", strategies=("P0", "P1"), load_multiplier=1.5, max_seeds=2)
+    assert len(s_cfg.scenarios) == 2
+    stress_res = run_stress_test(
+        cfg,
+        tmp_path / "stress",
+        multipliers=(0.5, 1.5),
+        base_scenario_id="S2",
+        strategies=("P0", "P1"),
+        max_seeds=2,
+        persist=True,
+        workers=2,
+    )
+    assert len(stress_res) == 2
+    fig = plot_stress_curve(
+        [0.5, 1.5],
+        {"P0": ([0.3, 0.55], [0.01, 0.02]), "P1": ([0.3, 0.65], [0.01, 0.02])},
+        metric_label="实际座位利用率",
+        as_percent=True,
+    )
+    png = save_figure(fig, tmp_path / "stress.png")
+    assert png.exists() and png.stat().st_size > 1000

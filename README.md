@@ -13,11 +13,11 @@
 
 ## 2. 环境安装与运行要求
 
-> **重要版本说明**：核心仿真模块使用了 PEP 649 延迟求值类型注解，建议使用 **Python ≥ 3.14**（推荐 3.14.3 或 3.15.3；若需在 Python 3.12/3.13 下运行，需在 `src/seat_sim/` 顶部添加 `from __future__ import annotations`）。
+> **版本兼容说明**：已补全延迟注解兼容，支持 **Python 3.12 / 3.13 / 3.14 / 3.15** 全版本稳定运行；`run_batch` 与 `ExperimentStore.save_batch` 已内置多核并行加速与单次规范化编码优化。
 
 ```powershell
-# 1. 创建虚拟环境（推荐使用 uv 或本地 Python 3.14+）
-uv venv .venv --python 3.14
+# 1. 创建虚拟环境（支持 Python 3.12+）
+uv venv .venv --python 3.12
 # 或 python -m venv .venv
 
 # 2. 安装依赖
@@ -31,14 +31,14 @@ uv venv .venv --python 3.14
 .venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -v tests
 ```
 
-### 3.2 运行 240 次主实验 + 敏感性与 P3 二维调优实验
+### 3.2 运行主实验 + 敏感性 + P3 二维调优 + 极端压力测试（支持多核并行）
 ```powershell
-# 完整执行 3 场景 × 4 策略 × 20 种子主实验、6 水平暂离期限敏感性、P3 二维参数调优（支持断点续跑）
-.venv\Scripts\python.exe train.py --mode all
-# 也可按需单独运行：--mode main | sensitivity | p3_tuning
+# 完整执行 240 次主实验 + 240 次暂离期限敏感性 + 160 次 P3 二维调优 + 150 次极端压力测试（共 790 次，支持多核并行与断点续跑）
+.venv\Scripts\python.exe train.py --mode all --workers 8
+# 也可按需单独运行：--mode main | sensitivity | p3_tuning | stress
 ```
 - 配置文件：`configs/main_experiment.json`
-- 落盘结果：`results/main/`、`results/sensitivity/`、`results/p3_tuning/`
+- 落盘结果：`results/main/`、`results/sensitivity/`、`results/p3_tuning/`、`results/stress/`
 - 运行日志：`logs/train_*.log`
 - 自动导出的样例数据：`data_sample/`（数据说明见 `data_sample/data_card.md`）
 
@@ -46,8 +46,14 @@ uv venv .venv --python 3.14
 ```powershell
 .venv\Scripts\python.exe evaluate.py --results results
 ```
-- 导出汇总表：`results/summary_descriptive.csv`、`results/summary_paired.csv`、`results/summary_sensitivity.csv`、`results/summary_p3_tuning.csv`、`results/evaluation_report.json`
-- 导出高清图表：`results/charts/`（时间序列、座位热力图、箱线图、多场景柱状对比图、敏感性曲线、P3 二维调优热力图）
+- 导出汇总表：`results/summary_descriptive.csv`、`results/summary_paired.csv`、`results/summary_sensitivity.csv`、`results/summary_p3_tuning.csv`、`results/summary_stress.csv`、`results/evaluation_report.json`
+- 导出高清图表：`results/charts/`（23 张高清图：柱状对比、箱线图、S3 时间序列、座位热力图、敏感性曲线、P3 二维调优热力图、极端压力测试曲线）
+
+### 3.5 一键打包课程提交压缩包
+```powershell
+.\scripts\pack_submission.ps1 -Name "姓名" -StudentId "学号"
+```
+自动校验必备目录并剔除 `.venv`、`.git` 及 GB 级原始运行缓存，输出符合任务书规范的 `项目112_姓名_学号.zip`。
 
 ### 3.4 启动 Streamlit 可视化交互应用
 ```powershell
