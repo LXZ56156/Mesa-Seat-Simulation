@@ -3,7 +3,7 @@
 ## 1. 数据来源与属性
 - **数据类型**：课程模拟仿真数据（Synthetic Course Simulation Data），不含任何真实学生个人信息。
 - **构建依据**：基于高校图书馆/自习室日常运行观察假设，结合《需求分析与系统架构设计报告 V1.2》第 2~3 节规则，由 `src/seat_sim/experiments/scenarios.py` 按固定随机种子可复现生成。
-- **配置文件**：`configs/main_experiment.json`（主实验 3 场景 × 4 策略 × 20 种子 = 240 次）与 `src/seat_sim/experiments/sensitivity.py`（暂离保留期限敏感性实验）。
+- **配置文件与实验脚本**：`configs/main_experiment.json`（主实验 240 次）与 `src/seat_sim/experiments/sensitivity.py`（暂离期限敏感性 240 次、P3 二维调优 160 次、极端到达率压力测试 150 次，合计 790 次）。
 
 ## 2. 场景规模与参数假设
 
@@ -45,10 +45,12 @@
 2. **外生需求复用与随机流隔离**：同一场景、同一种子下，P0～P3 共享完全一致的冻结学生到达序列与潜在暂离/预约意愿，通过 SHA-256 `demand_digest` 校验防止数据串扰。
 3. **一致性守恒检查**：每分钟强制校验 `FREE + OCCUPIED + HELD + RESERVED == capacity`，且 `0 <= utilization_rate <= occupancy_rate <= 1`。
 
-## 5. 数据划分方式
-- **主实验**：20 个固定整数随机种子（`1001`～`1020`），按 `(scenario_id, seed)` 配对，形成 3 × 4 × 20 = 240 次独立运行记录，保存在 `results/main/`。
-- **参数敏感性实验**：在 S2/S3 场景下固定 20 个随机种子，扫描 `holding_limit_minutes ∈ {0, 10, 20, 30, 45, 60}`，保存在 `results/sensitivity/`。
-- **样例数据**：运行 `python train.py` 后自动在 `data_sample/` 生成 `sample_arrivals_S2.csv`、`sample_timeseries_S2_P3.csv` 与 `sample_layout_6x10.json`。
+## 5. 数据划分方式（共 790 次仿真运行）
+- **主实验（240 次）**：20 个固定整数随机种子（`1001`～`1020`），按 `(scenario_id, seed)` 配对，形成 3 场景 × 4 策略 × 20 种子 = 240 次独立运行，保存在 `results/main/`，汇总见 `results/summary_descriptive.csv` 与 `results/summary_paired.csv`。
+- **暂离保留期限敏感性实验（240 次）**：在 S2/S3 场景下固定 20 个随机种子，扫描 `holding_limit_minutes ∈ {0, 10, 20, 30, 45, 60}`，保存在 `results/sensitivity/`，汇总见 `results/summary_sensitivity.csv`。
+- **P3 组合策略二维参数调优（160 次）**：在 S3 场景下固定 10 个随机种子，联合扫描 `holding_limit_minutes ∈ {10, 15, 20, 30}` × `grace_minutes ∈ {0, 5, 10, 15}`（16 组参数），保存在 `results/p3_tuning/`，汇总见 `results/summary_p3_tuning.csv`。
+- **极端到达率压力测试（150 次）**：以 S3 到达率为基准缩放 `0.5× / 1.0× / 1.5× / 2.0× / 2.5×`（5 档负荷 × P0/P1/P3 × 10 种子），保存在 `results/stress/`，汇总见 `results/summary_stress.csv`。
+- **样例数据**：运行 `train.py` 后自动在 `data_sample/` 生成 `sample_arrivals_S2.csv`、`sample_timeseries_S2_P3.csv` 与 `sample_layout_6x10.json`。
 
 ## 6. 隐私与局限性声明
 - **隐私合规**：全部数据均为程序生成的匿名模拟编号（如 `S2-1001-0001`），不涉及任何真实个人姓名、学号、校园卡号或轨迹隐私。
