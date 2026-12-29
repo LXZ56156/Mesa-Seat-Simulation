@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+import io
 import json
 import sys
+import zipfile
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,12 +29,15 @@ from seat_sim.analysis.charts import (
     STRATEGY_LABELS,
     plot_run_timeseries,
     plot_seat_heatmap,
+    plot_seat_snapshot,
     plot_sensitivity_curve,
     plot_strategy_boxplot,
     plot_strategy_comparison_bar,
 )
+from seat_sim.analysis.collector import RunData
 from seat_sim.analysis.descriptive import MetricKey, summarize_runs
 from seat_sim.analysis.paired import compare_paired
+from seat_sim.analysis.statistics import ExperimentRecord
 from seat_sim.config import (
     AbsenceSpec,
     DemandSpec,
@@ -43,9 +48,11 @@ from seat_sim.config import (
     load_config,
     validate_config,
 )
-from seat_sim.experiments.persistence import ExperimentStore
+from seat_sim.experiments._json_codec import _decode, digest, unpack
+from seat_sim.experiments.persistence import ExperimentStore, Manifest
 from seat_sim.experiments.runner import BatchResult, run_batch
 from seat_sim.simulation.reservation import ReservationRules
+from seat_sim.simulation.seat import SeatState
 
 DEFAULT_CONFIG_PATH = ROOT / "configs" / "main_experiment.json"
 RESULTS_ROOT = ROOT / "results"
@@ -221,8 +228,43 @@ def _metric_val(metrics_obj, name: str, scope: str = "main") -> float | None:
     return None
 
 
+def _render_phase_cards(out_record: ExperimentRecord, run_data: RunData) -> None:
+    """将主观察窗口 (0~T) 与清场疏散阶段 (T~T+L) 指标分开展示。"""
+    m = out_record.metrics
+    st.markdown("**主观察窗口核心指标（0 ~ T 分钟）**")
+    c1, c2, c3, c4, c5 = st.columns(5)
+    util = _metric_val(m, "utilization_rate")
+    occ = _metric_val(m, "occupancy_rate")
+    wait = _metric_val(m, "average_waiting_time")
+    cong = _metric_val(m, "congestion_rate")
+    aband = _metric_val(m, "student_abandonment_rate")
+    c1.metric("实际座位利用率", f"{util * 100:.1f}%" if util is not None else "N/A")
+    c2.metric("座位占用率(含占座)", f"{occ * 100:.1f}%" if occ is not None else "N/A")
+    c3.metric("平均首次等待", f"{wait:.2f} min" if wait is not None else "N/A")
+    c4.metric("拥堵比例", f"{cong * 100:.1f}%" if cong is not None else "N/A")
+    c5.metric("学生放弃率", f"{aband * 100:.1f}%" if aband is not None else "N/A")
+
+    # 清场阶段独立指标卡（基于观察截止快照与清场耗时）
+    evac = _metric_val(m, "evacuation_minutes", scope="clearance")
+    main_intervals = [iv for iv in run_data.intervals if iv.phase == "main"]
+    boundary_snap = main_intervals[-1].snapshot if main_intervals else run_data.initial_snapshot
+    b_occ = sum(1 for s in boundary_snap.seats if s.state == SeatState.OCCUPIED) if boundary_snap else 0
+    b_held = sum(1 for s in boundary_snap.seats if s.state == SeatState.HELD) if boundary_snap else 0
+    b_res = sum(1 for s in boundary_snap.seats if s.state == SeatState.RESERVED) if boundary_snap else 0
+    b_q = len(boundary_snap.queue) if boundary_snap else 0
+    status_text = getattr(out_record.status, "value", str(out_record.status))
+
+    st.markdown("**清场疏散阶段指标（主窗口截止后 T ~ T+L 分钟）**")
+    k1, k2, k3, k4, k5 = st.columns(5)
+    k1.metric("清场疏散总耗时", f"{evac:.0f} min" if evac is not None else "N/A")
+    k2.metric("截止时在座人数", f"{b_occ} 人")
+    k3.metric("截止时暂离占座", f"{b_held} 座")
+    k4.metric("截止时预约/排队", f"{b_res} 约 / {b_q} 排")
+    k5.metric("清场终止状态", status_text)
+
+
 def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> None:
-    """渲染结果区：单次运行核心指标/时间序列/热力图 + 多策略并排对照表。"""
+    """渲染结果区：多策略并排对照表 + 主窗口/清场分期指标卡 + 时间序列/热力图 + 分钟级座位动态回放。"""
     st.subheader("结果区 · 策略指标并排对比")
     table_rows = []
     for out in batch.outcomes:
@@ -257,40 +299,76 @@ def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> N
     df = pd.DataFrame(table_rows)
     st.dataframe(df, width="stretch", hide_index=True)
 
-    # 选取单次运行查看详细指标卡、时间序列和座位热力图
-    options = [
-        f"{o.record.identity.scenario_id} | {o.record.identity.strategy_id} | seed={o.record.identity.seed}"
-        for o in batch.outcomes
-        if o.data is not None
-    ]
-    if not options:
+    valid_outcomes = [o for o in batch.outcomes if o.data is not None]
+    if not valid_outcomes:
         st.warning("当前批次暂无可展示的明细运行数据。")
         return
 
+    options = [
+        f"{o.record.identity.scenario_id} | {STRATEGY_LABELS.get(o.record.identity.strategy_id, o.record.identity.strategy_id)} | seed={o.record.identity.seed}"
+        for o in valid_outcomes
+    ]
     chosen_idx = st.selectbox("选择查看单次仿真详情与热力图", range(len(options)), format_func=lambda i: options[i])
-    out = [o for o in batch.outcomes if o.data is not None][chosen_idx]
-    m = out.record.metrics
+    out = valid_outcomes[chosen_idx]
+    assert out.data is not None
 
-    c1, c2, c3, c4, c5 = st.columns(5)
-    util = _metric_val(m, "utilization_rate")
-    occ = _metric_val(m, "occupancy_rate")
-    wait = _metric_val(m, "average_waiting_time")
-    cong = _metric_val(m, "congestion_rate")
-    evac = _metric_val(m, "evacuation_minutes", scope="clearance")
-    c1.metric("实际座位利用率", f"{util * 100:.1f}%" if util is not None else "N/A")
-    c2.metric("座位占用率(含占座)", f"{occ * 100:.1f}%" if occ is not None else "N/A")
-    c3.metric("平均首次等待", f"{wait:.2f} min" if wait is not None else "N/A")
-    c4.metric("拥堵比例", f"{cong * 100:.1f}%" if cong is not None else "N/A")
-    c5.metric("清场疏散耗时", f"{evac:.0f} min" if evac is not None else "N/A")
+    _render_phase_cards(out.record, out.data)
 
     col_left, col_right = st.columns(2)
     with col_left:
         fig_ts = plot_run_timeseries(out.data)
         st.pyplot(fig_ts, clear_figure=True)
     with col_right:
-        hm_mode = st.radio("热力图模式", ("utilization", "idle"), format_func=lambda x: "实际使用率" if x == "utilization" else "占座/预约闲置率", horizontal=True)
+        hm_mode = st.radio(
+            "热力图模式",
+            ("utilization", "idle"),
+            format_func=lambda x: "实际使用率" if x == "utilization" else "占座/预约闲置率",
+            horizontal=True,
+        )
         fig_hm = plot_seat_heatmap(out.data, rows=rows, columns=columns, mode=hm_mode)
         st.pyplot(fig_hm, clear_figure=True)
+
+    # 分钟级座位四态时间轴动态回放（支持同分钟双策略并排对比）
+    st.markdown("---")
+    st.subheader("自习室座位实时四态 · 分钟级时间轴回放")
+    max_step = max(len(o.data.intervals) - 1 for o in valid_outcomes if o.data is not None)
+    minute_t = st.slider(
+        "拖动时间轴查看第 t 分钟全教室座位状态（支持主窗口与清场期）",
+        min_value=0,
+        max_value=max(max_step, 1),
+        value=min(60, max(max_step, 1)),
+        key="live_playback_slider",
+    )
+
+    if len(valid_outcomes) >= 2:
+        pcol1, pcol2 = st.columns(2)
+        with pcol1:
+            left_idx = st.selectbox(
+                "左侧对比策略",
+                range(len(options)),
+                index=0,
+                format_func=lambda i: options[i],
+                key="playback_left_sel",
+            )
+            left_out = valid_outcomes[left_idx]
+            assert left_out.data is not None
+            fig_l = plot_seat_snapshot(left_out.data, rows=rows, columns=columns, minute=minute_t)
+            st.pyplot(fig_l, clear_figure=True)
+        with pcol2:
+            right_idx = st.selectbox(
+                "右侧对比策略",
+                range(len(options)),
+                index=min(len(options) - 1, 1),
+                format_func=lambda i: options[i],
+                key="playback_right_sel",
+            )
+            right_out = valid_outcomes[right_idx]
+            assert right_out.data is not None
+            fig_r = plot_seat_snapshot(right_out.data, rows=rows, columns=columns, minute=minute_t)
+            st.pyplot(fig_r, clear_figure=True)
+    else:
+        fig_snap = plot_seat_snapshot(out.data, rows=rows, columns=columns, minute=minute_t)
+        st.pyplot(fig_snap, clear_figure=True)
 
     st.download_button(
         "下载本次对比结果 CSV",
@@ -300,25 +378,142 @@ def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> N
     )
 
 
+def _build_results_zip_bytes() -> bytes:
+    """将 results/ 下的所有 CSV 汇总表、evaluation_report.json 与 charts/*.png 打包为内存 ZIP。"""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname in (
+            "summary_descriptive.csv",
+            "summary_paired.csv",
+            "summary_sensitivity.csv",
+            "summary_p3_tuning.csv",
+            "evaluation_report.json",
+        ):
+            fpath = RESULTS_ROOT / fname
+            if fpath.exists():
+                zf.write(fpath, arcname=fname)
+        charts_dir = RESULTS_ROOT / "charts"
+        if charts_dir.exists():
+            for png in sorted(charts_dir.glob("*.png")):
+                zf.write(png, arcname=f"charts/{png.name}")
+    return buf.getvalue()
+
+
 def _render_batch_evaluation_tab() -> None:
-    """展示已落盘的 240 次主实验与敏感性实验统计表及图表。"""
-    st.subheader("正式 240 次主实验与敏感性分析结果")
+    """展示已落盘的 240 次主实验、敏感性分析与 P3 二维调优仪表盘。"""
+    st.subheader("正式 240 次主实验、敏感性分析与 P3 参数调优仪表盘")
     desc_csv = RESULTS_ROOT / "summary_descriptive.csv"
     paired_csv = RESULTS_ROOT / "summary_paired.csv"
     sens_csv = RESULTS_ROOT / "summary_sensitivity.csv"
+    p3_csv = RESULTS_ROOT / "summary_p3_tuning.csv"
 
     if not desc_csv.exists():
         st.info("尚未检测到正式批量实验汇总文件。请在终端运行 `python train.py` 和 `python evaluate.py` 生成完整 240 次实验结果。")
         return
 
     desc_df = pd.read_csv(desc_csv)
-    st.markdown("**描述统计（均值、方差、标准差、95% CI）**")
-    st.dataframe(desc_df, width="stretch", hide_index=True)
+    paired_df = pd.read_csv(paired_csv) if paired_csv.exists() else pd.DataFrame()
 
-    if paired_csv.exists():
-        paired_df = pd.read_csv(paired_csv)
+    # 顶部核心结论 KPI 卡
+    if not paired_df.empty:
+        st.markdown("**核心实验结论速览（配对检验 vs P0 基准，n = 20 种子）**")
+        kc1, kc2, kc3, kc4 = st.columns(4)
+
+        def _get_pp(sc: str, cand: str, metric: str) -> tuple[float | None, float | None]:
+            sub = paired_df[
+                (paired_df["scenario_id"] == sc)
+                & (paired_df["candidate"] == cand)
+                & (paired_df["metric"] == metric)
+            ]
+            if sub.empty:
+                return None, None
+            row = sub.iloc[0]
+            pp = float(row["mean_pp"]) if pd.notna(row["mean_pp"]) else None
+            pv = float(row["p_value"]) if pd.notna(row["p_value"]) else None
+            return pp, pv
+
+        s2_p1_pp, s2_p1_p = _get_pp("S2", "P1", "utilization_rate")
+        s3_p1_pp, s3_p1_p = _get_pp("S3", "P1", "utilization_rate")
+        s3_p3_pp, s3_p3_p = _get_pp("S3", "P3", "utilization_rate")
+        s3_p3_ab, _ = _get_pp("S3", "P3", "student_abandonment_rate")
+
+        kc1.metric(
+            "S2 常规高峰 · P1 利用率增益",
+            f"+{s2_p1_pp:.2f} pp" if s2_p1_pp is not None else "N/A",
+            delta="p < 0.001 ***" if s2_p1_p is not None and s2_p1_p < 0.001 else None,
+        )
+        kc2.metric(
+            "S3 考前高压 · P1 利用率增益",
+            f"+{s3_p1_pp:.2f} pp" if s3_p1_pp is not None else "N/A",
+            delta="p < 0.001 ***" if s3_p1_p is not None and s3_p1_p < 0.001 else None,
+        )
+        kc3.metric(
+            "S3 考前高压 · P3 利用率增益",
+            f"+{s3_p3_pp:.2f} pp" if s3_p3_pp is not None else "N/A",
+            delta="p < 0.001 ***" if s3_p3_p is not None and s3_p3_p < 0.001 else None,
+        )
+        kc4.metric(
+            "S3 考前高压 · P3 放弃率变化",
+            f"{s3_p3_ab:+.2f} pp" if s3_p3_ab is not None else "N/A",
+            delta="显著降低拥堵放弃" if s3_p3_ab is not None and s3_p3_ab < 0 else None,
+            delta_color="inverse",
+        )
+
+    # 一键打包导出全部 CSV + 图表 ZIP
+    st.download_button(
+        "一键打包下载全部汇总表与高清图表 (.zip)",
+        data=_build_results_zip_bytes(),
+        file_name="mesa_seat_simulation_results.zip",
+        mime="application/zip",
+    )
+
+    # 交互式筛选器
+    st.markdown("**交互式数据表筛选**")
+    fc1, fc2, fc3 = st.columns(3)
+    with fc1:
+        sc_filter = st.multiselect(
+            "筛选场景",
+            options=sorted(desc_df["scenario_id"].unique().tolist()),
+            default=sorted(desc_df["scenario_id"].unique().tolist()),
+            key="batch_sc_filter",
+        )
+    with fc2:
+        st_filter = st.multiselect(
+            "筛选策略",
+            options=sorted(desc_df["strategy_id"].unique().tolist()),
+            default=sorted(desc_df["strategy_id"].unique().tolist()),
+            key="batch_st_filter",
+        )
+    with fc3:
+        metric_opts = desc_df["metric"].unique().tolist()
+        default_metrics = [
+            m
+            for m in ("utilization_rate", "occupancy_rate", "held_idle_rate", "average_waiting_time", "student_abandonment_rate")
+            if m in metric_opts
+        ]
+        m_filter = st.multiselect(
+            "筛选指标",
+            options=metric_opts,
+            default=default_metrics or metric_opts[:5],
+            key="batch_metric_filter",
+        )
+
+    filtered_desc = desc_df[
+        desc_df["scenario_id"].isin(sc_filter)
+        & desc_df["strategy_id"].isin(st_filter)
+        & desc_df["metric"].isin(m_filter)
+    ]
+    st.markdown("**描述统计（均值、方差、标准差、95% CI）**")
+    st.dataframe(filtered_desc, width="stretch", hide_index=True)
+
+    if not paired_df.empty:
+        filtered_paired = paired_df[
+            paired_df["scenario_id"].isin(sc_filter)
+            & paired_df["candidate"].isin([s for s in st_filter if s != "P0"] or ["P1", "P2", "P3"])
+            & paired_df["metric"].isin(m_filter)
+        ]
         st.markdown("**配对比较（P1 / P2 / P3 vs P0 Baseline）**")
-        st.dataframe(paired_df, width="stretch", hide_index=True)
+        st.dataframe(filtered_paired, width="stretch", hide_index=True)
 
     charts_dir = RESULTS_ROOT / "charts"
     if charts_dir.exists():
@@ -339,6 +534,8 @@ def _render_batch_evaluation_tab() -> None:
             ("sensitivity_held_idle_rate.png", "暂离保留期限敏感性曲线 — 暂离占座闲置占比"),
             ("sensitivity_average_waiting_time.png", "暂离保留期限敏感性曲线 — 平均首次等待时间"),
             ("sensitivity_hold_expired_students.png", "暂离保留期限敏感性曲线 — 暂离失座人数"),
+            ("p3_tuning_utilization_rate.png", "P3 二维参数调优热力图 — 实际座位利用率（暂离期限 × 签到宽限）"),
+            ("p3_tuning_student_abandonment_rate.png", "P3 二维参数调优热力图 — 学生放弃率（暂离期限 × 签到宽限）"),
         )
         available = [(f, c) for f, c in all_charts if (charts_dir / f).exists()]
         if available:
@@ -347,29 +544,73 @@ def _render_batch_evaluation_tab() -> None:
                 with cols[idx % 2]:
                     st.image(str(charts_dir / fname), caption=caption, width="stretch")
 
+    if p3_csv.exists():
+        p3_df = pd.read_csv(p3_csv)
+        st.markdown("**P3 组合策略二维参数调优明细（暂离期限 × 预约签到宽限期，S3 场景）**")
+        st.dataframe(p3_df, width="stretch", hide_index=True)
+
     if sens_csv.exists():
         sens_df = pd.read_csv(sens_csv)
         st.markdown("**暂离保留期限敏感性数据**")
         st.dataframe(sens_df, width="stretch", hide_index=True)
 
 
+def _fast_load_history_records(store_dir: Path) -> tuple[ExperimentConfig, list[ExperimentRecord]]:
+    """快速只读恢复本地持久化实验库中的配置与全部运行记录（不加载全量时间序列）。"""
+    cfg = unpack((store_dir / "config.json").read_bytes(), "config", ExperimentConfig)
+    manifest = unpack((store_dir / "manifest.json").read_bytes(), "manifest", Manifest)
+    attempts_dir = store_dir / "attempts"
+    recs: list[ExperimentRecord] = []
+    for att in manifest.attempts:
+        if not att.sha256:
+            continue
+        fpath = attempts_dir / f"{digest(att.run_id.encode())}.json"
+        if not fpath.exists():
+            continue
+        obj = json.loads(fpath.read_text(encoding="utf-8"))
+        recs.append(_decode(obj["payload"]["record"], ExperimentRecord))
+    return cfg, recs
+
+
+def _fast_load_single_run_data(store_dir: Path, run_id: str) -> RunData | None:
+    """按需解码单个历史运行的完整 RunData 用于时间序列、热力图与时间轴回放。"""
+    fpath = store_dir / "attempts" / f"{digest(run_id.encode())}.json"
+    if not fpath.exists():
+        return None
+    obj = json.loads(fpath.read_text(encoding="utf-8"))
+    raw_data = obj.get("payload", {}).get("data")
+    if raw_data is None:
+        return None
+    return _decode(raw_data, RunData)
+
+
 def _render_history_tab() -> None:
-    """历史区：浏览本地落盘的交互运行与批量实验库，支持恢复查看与下载。"""
-    st.subheader("历史区 · 本地持久化实验记录")
-    stores: list[Path] = []
+    """历史区：浏览本地持久化实验库，支持按场景/策略筛选、一键恢复回放图表及下载 CSV/JSON。"""
+    st.subheader("历史区 · 本地持久化实验记录与回放")
+    stores: list[tuple[str, Path]] = []
     if (RESULTS_ROOT / "main" / "manifest.json").exists():
-        stores.append(RESULTS_ROOT / "main")
+        stores.append(("主实验 / main", RESULTS_ROOT / "main"))
     if APP_HISTORY_ROOT.exists():
         for child in sorted(APP_HISTORY_ROOT.iterdir(), reverse=True):
             if child.is_dir() and (child / "manifest.json").exists():
-                stores.append(child)
+                stores.append((f"交互运行 / {child.name}", child))
+    sens_root = RESULTS_ROOT / "sensitivity"
+    if sens_root.exists():
+        for child in sorted(sens_root.iterdir()):
+            if child.is_dir() and (child / "manifest.json").exists():
+                stores.append((f"敏感性 / {child.name}", child))
+    p3_root = RESULTS_ROOT / "p3_tuning"
+    if p3_root.exists():
+        for child in sorted(p3_root.iterdir()):
+            if child.is_dir() and (child / "manifest.json").exists():
+                stores.append((f"P3调优 / {child.name}", child))
 
     if not stores:
         st.info("本地暂无历史实验记录。请在左侧勾选「保存记录到本地历史」后运行仿真，或运行 `python train.py`。")
         return
 
     records = []
-    for p in stores:
+    for label, p in stores:
         try:
             cfg_raw = json.loads((p / "config.json").read_text(encoding="utf-8"))
             man_raw = json.loads((p / "manifest.json").read_text(encoding="utf-8"))
@@ -377,7 +618,7 @@ def _render_history_tab() -> None:
             man_data = man_raw.get("payload", man_raw)
             attempts = man_data.get("attempts", [])
             records.append({
-                "实验目录": p.name,
+                "来源分类": label,
                 "实验编号": cfg_data.get("experiment_id", p.name),
                 "用途": cfg_data.get("purpose", "-"),
                 "场景策略数": len(cfg_data.get("scenarios", [])),
@@ -386,21 +627,125 @@ def _render_history_tab() -> None:
                 "路径": str(p),
             })
         except Exception as exc:
-            records.append({"实验目录": p.name, "实验编号": f"读取失败: {exc}", "用途": "-", "场景策略数": 0, "种子数": 0, "已落盘运行数": 0, "路径": str(p)})
+            records.append({
+                "来源分类": label,
+                "实验编号": f"读取失败: {exc}",
+                "用途": "-",
+                "场景策略数": 0,
+                "种子数": 0,
+                "已落盘运行数": 0,
+                "路径": str(p),
+            })
 
     hist_df = pd.DataFrame(records)
     st.dataframe(hist_df.drop(columns=["路径"]), width="stretch", hide_index=True)
 
-    selected_name = st.selectbox("选择历史实验导出配置", [r["实验目录"] for r in records])
-    chosen_path = Path(next(r["路径"] for r in records if r["实验目录"] == selected_name))
+    selected_label = st.selectbox("选择历史实验库进行查阅、回放或导出", [r["来源分类"] for r in records])
+    chosen_path = Path(next(r["路径"] for r in records if r["来源分类"] == selected_label))
+
+    dl_col1, dl_col2 = st.columns([1, 1])
     cfg_file = chosen_path / "config.json"
     if cfg_file.exists():
+        with dl_col1:
+            st.download_button(
+                f"下载 config.json ({chosen_path.name})",
+                data=cfg_file.read_bytes(),
+                file_name=f"{chosen_path.name}_config.json",
+                mime="application/json",
+            )
+    with dl_col2:
+        load_clicked = st.button("从本地恢复并回放该实验库", key="load_history_store_btn")
+
+    if load_clicked:
+        with st.spinner("正在只读恢复历史运行记录..."):
+            try:
+                st.session_state["loaded_history_path"] = str(chosen_path)
+                st.session_state["loaded_history_data"] = _fast_load_history_records(chosen_path)
+            except Exception as exc:
+                st.error(f"恢复历史实验库失败：{exc}")
+                return
+
+    if st.session_state.get("loaded_history_path") == str(chosen_path) and "loaded_history_data" in st.session_state:
+        h_cfg, h_recs = st.session_state["loaded_history_data"]
+        if not h_recs:
+            st.warning("该实验库中暂无已完成的运行记录。")
+            return
+
+        # 按场景与策略筛选
+        h_sc_all = sorted({r.identity.scenario_id for r in h_recs})
+        h_st_all = sorted({r.identity.strategy_id for r in h_recs})
+        f1, f2 = st.columns(2)
+        with f1:
+            sel_sc = st.multiselect("按场景筛选", h_sc_all, default=h_sc_all, key="hist_sc_sel")
+        with f2:
+            sel_st = st.multiselect("按策略筛选", h_st_all, default=h_st_all, key="hist_st_sel")
+
+        filtered_recs = [
+            r for r in h_recs if r.identity.scenario_id in sel_sc and r.identity.strategy_id in sel_st
+        ]
+        summary_rows = []
+        for r in filtered_recs:
+            m = r.metrics
+            util = _metric_val(m, "utilization_rate")
+            occ = _metric_val(m, "occupancy_rate")
+            wait = _metric_val(m, "average_waiting_time")
+            aband = _metric_val(m, "student_abandonment_rate")
+            evac = _metric_val(m, "evacuation_minutes", scope="clearance")
+            summary_rows.append({
+                "场景": r.identity.scenario_id,
+                "策略": r.identity.strategy_id,
+                "种子": r.identity.seed,
+                "状态": getattr(r.status, "value", str(r.status)),
+                "实际利用率(%)": round(util * 100, 2) if util is not None else None,
+                "座位占用率(%)": round(occ * 100, 2) if occ is not None else None,
+                "平均等待(min)": round(wait, 2) if wait is not None else None,
+                "放弃率(%)": round(aband * 100, 2) if aband is not None else None,
+                "清场耗时(min)": round(evac, 1) if evac is not None else None,
+            })
+
+        rec_df = pd.DataFrame(summary_rows)
+        st.dataframe(rec_df, width="stretch", hide_index=True)
         st.download_button(
-            f"下载 {selected_name} 的 config.json",
-            data=cfg_file.read_bytes(),
-            file_name=f"{selected_name}_config.json",
-            mime="application/json",
+            f"下载 {chosen_path.name} 筛选明细 CSV",
+            data=rec_df.to_csv(index=False).encode("utf-8-sig"),
+            file_name=f"{chosen_path.name}_records.csv",
+            mime="text/csv",
+            key="dl_hist_csv",
         )
+
+        if filtered_recs:
+            run_labels = [
+                f"{r.identity.scenario_id} | {r.identity.strategy_id} | seed={r.identity.seed} ({getattr(r.status, 'value', r.status)})"
+                for r in filtered_recs
+            ]
+            pick_idx = st.selectbox("选择单条历史运行回放图表与时间轴", range(len(run_labels)), format_func=lambda i: run_labels[i], key="hist_run_pick")
+            picked_rec = filtered_recs[pick_idx]
+            run_data = _fast_load_single_run_data(chosen_path, picked_rec.identity.run_id)
+            if run_data is not None:
+                scene_meta = next(
+                    (
+                        s
+                        for s in h_cfg.scenarios
+                        if s.scenario_id == picked_rec.identity.scenario_id
+                        and s.strategy_id == picked_rec.identity.strategy_id
+                    ),
+                    h_cfg.scenarios[0],
+                )
+                _render_phase_cards(picked_rec, run_data)
+                hc1, hc2 = st.columns(2)
+                with hc1:
+                    st.pyplot(plot_run_timeseries(run_data), clear_figure=True)
+                with hc2:
+                    st.pyplot(
+                        plot_seat_heatmap(run_data, rows=scene_meta.rows, columns=scene_meta.columns, mode="utilization"),
+                        clear_figure=True,
+                    )
+                max_m = max(len(run_data.intervals) - 1, 1)
+                hm_t = st.slider("历史运行分钟级座位快照", 0, max_m, value=min(60, max_m), key="hist_snap_slider")
+                st.pyplot(
+                    plot_seat_snapshot(run_data, rows=scene_meta.rows, columns=scene_meta.columns, minute=hm_t),
+                    clear_figure=True,
+                )
 
 
 def main() -> None:

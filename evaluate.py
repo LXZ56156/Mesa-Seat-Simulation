@@ -22,6 +22,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from seat_sim.analysis.charts import (
+    plot_p3_tuning_heatmap,
     plot_run_timeseries,
     plot_seat_heatmap,
     plot_sensitivity_curve,
@@ -338,6 +339,122 @@ def evaluate_sensitivity(sens_dir: Path, out_dir: Path, *, verify_full: bool = F
     return {"levels": levels, "rows": len(rows), "charts": sens_charts}
 
 
+def evaluate_p3_tuning(
+    tuning_dir: Path,
+    out_dir: Path,
+    *,
+    p1_s3_utilization: float | None = None,
+    verify_full: bool = False,
+) -> dict[str, object] | None:
+    """评估 P3 组合策略二维参数调优（暂离期限 × 预约签到宽限期）并绘制热力图。"""
+    if not tuning_dir.exists():
+        return None
+
+    import numpy as np
+
+    cell_dirs = [
+        p
+        for p in tuning_dir.iterdir()
+        if p.is_dir() and p.name.startswith("h") and "_g" in p.name and (p / "manifest.json").exists()
+    ]
+    if not cell_dirs:
+        return None
+
+    target_metrics = (
+        MetricKey("utilization_rate", "main", "ratio", "V1.2"),
+        MetricKey("reserved_idle_rate", "main", "ratio", "V1.2"),
+        MetricKey("average_waiting_time", "main", "minutes", "V1.2"),
+        MetricKey("student_abandonment_rate", "main", "student_ratio", "V1.2"),
+    )
+    rows: list[dict[str, object]] = []
+    grid_vals: dict[str, dict[tuple[int, int], float]] = {m.name: {} for m in target_metrics}
+    h_set: set[int] = set()
+    g_set: set[int] = set()
+
+    for cdir in cell_dirs:
+        h_part, g_part = cdir.name.split("_g", 1)
+        h_val = int(h_part.removeprefix("h"))
+        g_val = int(g_part)
+        h_set.add(h_val)
+        g_set.add(g_val)
+        if verify_full:
+            store = ExperimentStore.open(cdir)
+            batch = store.load_batch()
+            ccfg, cplan, crecords = store.config, batch.plan, batch.records
+        else:
+            ccfg, cplan, crecords, _ = _load_store_fast(cdir)
+
+        row: dict[str, object] = {
+            "holding_limit_minutes": h_val,
+            "grace_minutes": g_val,
+            "n": len(crecords),
+        }
+        for metric in target_metrics:
+            sums = summarize_runs(crecords, metric, plan=cplan, confidence_level=ccfg.confidence_level)
+            mean_v = sums[0].mean if sums and sums[0].mean is not None else 0.0
+            std_v = sums[0].std if sums and sums[0].std is not None else 0.0
+            row[f"{metric.name}_mean"] = round(mean_v, 6)
+            row[f"{metric.name}_std"] = round(std_v, 6)
+            grid_vals[metric.name][(h_val, g_val)] = mean_v
+        rows.append(row)
+
+    rows.sort(key=lambda r: (int(r["holding_limit_minutes"]), int(r["grace_minutes"])))
+    _write_csv(
+        out_dir / "summary_p3_tuning.csv",
+        [
+            "holding_limit_minutes",
+            "grace_minutes",
+            "n",
+            "utilization_rate_mean",
+            "utilization_rate_std",
+            "reserved_idle_rate_mean",
+            "reserved_idle_rate_std",
+            "average_waiting_time_mean",
+            "average_waiting_time_std",
+            "student_abandonment_rate_mean",
+            "student_abandonment_rate_std",
+        ],
+        rows,
+    )
+
+    h_levels = sorted(h_set)
+    g_levels = sorted(g_set)
+    charts_dir = out_dir / "charts"
+    charts: list[str] = []
+    for metric_name, is_pct, label in (
+        ("utilization_rate", True, "实际座位利用率"),
+        ("student_abandonment_rate", True, "学生放弃率"),
+    ):
+        mat = np.zeros((len(h_levels), len(g_levels)), dtype=float)
+        for ri, hv in enumerate(h_levels):
+            for ci, gv in enumerate(g_levels):
+                mat[ri, ci] = grid_vals[metric_name].get((hv, gv), 0.0)
+        fig = plot_p3_tuning_heatmap(
+            h_levels,
+            g_levels,
+            mat,
+            metric_label=label,
+            as_percent=is_pct,
+            baseline_value=p1_s3_utilization if metric_name == "utilization_rate" else None,
+            baseline_label="P1(20min) S3 均值",
+        )
+        charts.append(str(save_figure(fig, charts_dir / f"p3_tuning_{metric_name}.png")))
+
+    best_cell = max(rows, key=lambda r: float(r["utilization_rate_mean"]))
+    return {
+        "holding_levels": h_levels,
+        "grace_levels": g_levels,
+        "cells": len(rows),
+        "best_cell": {
+            "holding_limit_minutes": best_cell["holding_limit_minutes"],
+            "grace_minutes": best_cell["grace_minutes"],
+            "utilization_rate": best_cell["utilization_rate_mean"],
+            "student_abandonment_rate": best_cell["student_abandonment_rate_mean"],
+        },
+        "charts": charts,
+    }
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="自习室仿真实验独立评估与图表生成")
     parser.add_argument("--results", type=Path, default=ROOT / "results", help="结果根目录")
@@ -356,6 +473,25 @@ def main(argv: list[str] | None = None) -> int:
     sens_report = evaluate_sensitivity(args.results / "sensitivity", args.results, verify_full=args.verify_full)
     if sens_report is not None:
         report["sensitivity"] = sens_report
+
+    # 读取 S3 下 P1 主实验实际利用率作为 P3 调优热力图参考线
+    p1_s3_util: float | None = None
+    desc_path = args.results / "summary_descriptive.csv"
+    if desc_path.exists():
+        with desc_path.open("r", encoding="utf-8-sig") as f:
+            for row in csv.DictReader(f):
+                if row["scenario_id"] == "S3" and row["strategy_id"] == "P1" and row["metric"] == "utilization_rate":
+                    p1_s3_util = float(row["mean"])
+                    break
+
+    p3_report = evaluate_p3_tuning(
+        args.results / "p3_tuning",
+        args.results,
+        p1_s3_utilization=p1_s3_util,
+        verify_full=args.verify_full,
+    )
+    if p3_report is not None:
+        report["p3_tuning"] = p3_report
 
     report_path = args.results / "evaluation_report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

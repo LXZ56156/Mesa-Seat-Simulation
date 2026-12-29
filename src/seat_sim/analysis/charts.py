@@ -278,3 +278,127 @@ def plot_sensitivity_curve(
     ax.legend(loc="best", fontsize=9)
     ax.grid(True, linestyle=":", alpha=0.55)
     return fig
+
+
+def plot_seat_snapshot(
+    run_data: RunData,
+    *,
+    rows: int,
+    columns: int,
+    minute: int,
+    title: str | None = None,
+) -> Figure:
+    """绘制指定分钟 t 的自习室二维座位实时四态快照（空闲/在座学习/暂离占座/预约锁定）。"""
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch
+
+    configure_chinese_font()
+    if not run_data.intervals:
+        fig, ax = plt.subplots(figsize=(7.2, 4.2), layout="constrained")
+        ax.text(0.5, 0.5, "无可用时间步快照", ha="center", va="center")
+        ax.axis("off")
+        return fig
+
+    idx = max(0, min(minute, len(run_data.intervals) - 1))
+    rec = run_data.intervals[idx]
+    state_to_code = {
+        SeatState.FREE: 0,
+        SeatState.OCCUPIED: 1,
+        SeatState.HELD: 2,
+        SeatState.RESERVED: 3,
+    }
+    short_code = {
+        SeatState.FREE: "空",
+        SeatState.OCCUPIED: "学",
+        SeatState.HELD: "占",
+        SeatState.RESERVED: "约",
+    }
+    counts = {s: 0 for s in SeatState}
+    grid = np.zeros((rows, columns), dtype=int)
+    labels = [["" for _ in range(columns)] for _ in range(rows)]
+
+    for seat in rec.snapshot.seats:
+        counts[seat.state] += 1
+        if 0 <= seat.row < rows and 0 <= seat.column < columns:
+            grid[seat.row, seat.column] = state_to_code[seat.state]
+            labels[seat.row][seat.column] = short_code[seat.state]
+
+    cmap = ListedColormap(["#f1f5f9", "#2563eb", "#f59e0b", "#8b5cf6"])
+    fig, ax = plt.subplots(figsize=(max(6.8, columns * 0.68), max(4.2, rows * 0.68)), layout="constrained")
+    ax.imshow(grid, cmap=cmap, vmin=0, vmax=3, aspect="equal")
+
+    # 绘制格子边框线
+    ax.set_xticks(np.arange(-0.5, columns, 1), minor=True)
+    ax.set_yticks(np.arange(-0.5, rows, 1), minor=True)
+    ax.grid(which="minor", color="white", linestyle="-", linewidth=1.6)
+    ax.tick_params(which="minor", bottom=False, left=False)
+
+    for r in range(rows):
+        for c in range(columns):
+            code = grid[r, c]
+            txt_color = "#475569" if code == 0 else "white"
+            ax.text(c, r, labels[r][c], ha="center", va="center", color=txt_color, fontsize=8.5, fontweight="bold")
+
+    ax.set_xticks(range(columns), [f"C{c + 1}" for c in range(columns)])
+    ax.set_yticks(range(rows), [f"R{r + 1}" for r in range(rows)])
+    phase_label = "主观察期" if rec.phase == "main" else "清场疏散期"
+    q_len = len(rec.snapshot.queue)
+    cap = max(run_data.capacity, 1)
+    util_now = counts[SeatState.OCCUPIED] / cap * 100.0
+    ax.set_title(
+        title
+        or f"t = {rec.start} min ({phase_label}) | 在座 {counts[SeatState.OCCUPIED]} ({util_now:.0f}%) · "
+        f"暂离 {counts[SeatState.HELD]} · 预约 {counts[SeatState.RESERVED]} · 排队 {q_len} 人",
+        fontsize=10,
+    )
+    legend_handles = [
+        Patch(facecolor="#2563eb", label=f"在座学习 ({counts[SeatState.OCCUPIED]})"),
+        Patch(facecolor="#f59e0b", label=f"暂离占座 ({counts[SeatState.HELD]})"),
+        Patch(facecolor="#8b5cf6", label=f"预约锁定 ({counts[SeatState.RESERVED]})"),
+        Patch(facecolor="#f1f5f9", edgecolor="#cbd5e1", label=f"空闲 ({counts[SeatState.FREE]})"),
+    ]
+    ax.legend(handles=legend_handles, loc="upper center", bbox_to_anchor=(0.5, -0.08), ncol=4, fontsize=8.2, frameon=False)
+    return fig
+
+
+def plot_p3_tuning_heatmap(
+    holding_limits: Sequence[int],
+    grace_minutes: Sequence[int],
+    matrix: np.ndarray,
+    *,
+    metric_label: str,
+    as_percent: bool = False,
+    baseline_value: float | None = None,
+    baseline_label: str = "P1 基准",
+    title: str | None = None,
+) -> Figure:
+    """绘制 P3 组合策略二维参数调优热力图（暂离保留期限 × 预约签到宽限期）。"""
+    configure_chinese_font()
+    scale = 100.0 if as_percent else 1.0
+    data = np.asarray(matrix, dtype=float) * scale
+
+    fig, ax = plt.subplots(figsize=(7.6, 5.0), layout="constrained")
+    cmap = "YlGnBu" if as_percent else "YlOrRd"
+    im = ax.imshow(data, cmap=cmap, aspect="auto")
+    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+    cbar.set_label(f"{metric_label} (%)" if as_percent else metric_label)
+
+    mid = (float(np.nanmin(data)) + float(np.nanmax(data))) / 2.0 if data.size else 0.0
+    for r in range(len(holding_limits)):
+        for c in range(len(grace_minutes)):
+            val = data[r, c]
+            txt_color = "white" if val > mid else "#0f172a"
+            fmt = f"{val:.1f}%" if as_percent else f"{val:.2f}"
+            ax.text(c, r, fmt, ha="center", va="center", color=txt_color, fontsize=9.5, fontweight="bold")
+
+    ax.set_xticks(range(len(grace_minutes)), [f"{g} min" for g in grace_minutes])
+    ax.set_yticks(range(len(holding_limits)), [f"{h} min" for h in holding_limits])
+    ax.set_xlabel("预约签到宽限期 grace_minutes (分钟)")
+    ax.set_ylabel("暂离保留期限 holding_limit_minutes (分钟)")
+    suffix = ""
+    if baseline_value is not None:
+        bval = baseline_value * scale
+        bfmt = f"{bval:.2f}%" if as_percent else f"{bval:.2f}"
+        suffix = f"（{baseline_label}: {bfmt}）"
+    ax.set_title(title or f"场景 S3 · P3 组合策略二维参数调优 — {metric_label}{suffix}")
+    return fig

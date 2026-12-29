@@ -171,3 +171,60 @@ def test_cli_train_and_evaluate_on_temp_config(tmp_path: Path):
     assert (out_dir / "summary_descriptive.csv").exists()
     assert (out_dir / "summary_paired.csv").exists()
     assert (out_dir / "evaluation_report.json").exists()
+
+
+def test_snapshot_playback_and_p3_tuning_helpers(tmp_path: Path):
+    """验证分钟级座位四态快照绘图、P3 二维参数调优配置与热力图、历史快速回放接口。"""
+    import numpy as np
+    from seat_sim.analysis.charts import plot_p3_tuning_heatmap, plot_seat_snapshot
+    from seat_sim.experiments.sensitivity import build_p3_tuning_config, run_p3_2d_tuning
+
+    cfg = ui_app.build_ui_experiment_config(
+        scenario_preset="S3",
+        strategies=["P0", "P3"],
+        rows=3,
+        columns=4,
+        T=20,
+        L=40,
+        seeds=(301,),
+        holding_limit=15,
+        max_locks=6,
+        grace_minutes=5,
+        absence_prob=0.02,
+        reserve_prob=0.35,
+        no_show_prob=0.15,
+        delay_prob=0.15,
+    )
+    batch = run_batch(cfg)
+    data = batch.outcomes[0].data
+    assert data is not None
+    snap_png = save_figure(plot_seat_snapshot(data, rows=3, columns=4, minute=10), tmp_path / "snap.png")
+    assert snap_png.exists() and snap_png.stat().st_size > 1000
+
+    p3_cfg = build_p3_tuning_config(cfg, scenario_id="S3", holding_limit_minutes=10, grace_minutes=0, max_seeds=1)
+    assert p3_cfg.scenarios[0].holding_limit_minutes == 10
+    assert p3_cfg.scenarios[0].reservation is not None
+    assert p3_cfg.scenarios[0].reservation.grace_minutes == 0
+
+    cells = run_p3_2d_tuning(
+        cfg,
+        tmp_path / "p3_tuning",
+        holding_limits=(10,),
+        grace_minutes_list=(0, 5),
+        scenario_id="S3",
+        max_seeds=1,
+        persist=True,
+    )
+    assert len(cells) == 2
+    hm_png = save_figure(
+        plot_p3_tuning_heatmap([10], [0, 5], np.array([[0.65, 0.62]]), metric_label="实际座位利用率", as_percent=True),
+        tmp_path / "p3_hm.png",
+    )
+    assert hm_png.exists() and hm_png.stat().st_size > 1000
+
+    # 验证历史快速恢复接口
+    h_cfg, h_recs = ui_app._fast_load_history_records(cells[0].store_dir)
+    assert len(h_recs) == 1
+    assert h_cfg.scenarios[0].holding_limit_minutes == 10
+    reloaded_data = ui_app._fast_load_single_run_data(cells[0].store_dir, h_recs[0].identity.run_id)
+    assert reloaded_data is not None and len(reloaded_data.intervals) > 0

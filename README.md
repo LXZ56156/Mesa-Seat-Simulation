@@ -31,13 +31,14 @@ uv venv .venv --python 3.14
 .venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -v tests
 ```
 
-### 3.2 运行 240 次主实验 + 暂离期限敏感性实验
+### 3.2 运行 240 次主实验 + 敏感性与 P3 二维调优实验
 ```powershell
-# 完整执行 3 场景 × 4 策略 × 20 种子主实验与 6 水平敏感性实验（支持断点续跑）
+# 完整执行 3 场景 × 4 策略 × 20 种子主实验、6 水平暂离期限敏感性、P3 二维参数调优（支持断点续跑）
 .venv\Scripts\python.exe train.py --mode all
+# 也可按需单独运行：--mode main | sensitivity | p3_tuning
 ```
 - 配置文件：`configs/main_experiment.json`
-- 落盘结果：`results/main/`、`results/sensitivity/`
+- 落盘结果：`results/main/`、`results/sensitivity/`、`results/p3_tuning/`
 - 运行日志：`logs/train_*.log`
 - 自动导出的样例数据：`data_sample/`（数据说明见 `data_sample/data_card.md`）
 
@@ -45,18 +46,22 @@ uv venv .venv --python 3.14
 ```powershell
 .venv\Scripts\python.exe evaluate.py --results results
 ```
-- 导出汇总表：`results/summary_descriptive.csv`、`results/summary_paired.csv`、`results/summary_sensitivity.csv`、`results/evaluation_report.json`
-- 导出高清图表：`results/charts/`（时间序列、座位热力图、箱线图、多场景柱状对比图、敏感性曲线）
+- 导出汇总表：`results/summary_descriptive.csv`、`results/summary_paired.csv`、`results/summary_sensitivity.csv`、`results/summary_p3_tuning.csv`、`results/evaluation_report.json`
+- 导出高清图表：`results/charts/`（时间序列、座位热力图、箱线图、多场景柱状对比图、敏感性曲线、P3 二维调优热力图）
 
 ### 3.4 启动 Streamlit 可视化交互应用
 ```powershell
+# 方式一：一键环境自检并启动（推荐）
+.\run_demo.ps1
+
+# 方式二：直接启动
 .venv\Scripts\streamlit.exe run app.py
 ```
 应用包含四个明确分区：
 - **输入区**：侧边栏集中配置场景预设、策略集合、布局行列、主窗口/清场时长、暂离期限、预约规则与随机种子，点击提交按钮后统一校验并运行。
 - **错误提示区**：对负数、超限、缺失、预约锁座超容量、概率之和超 1 等异常输入提供明确中文报错与修正建议。
-- **结果区**：展示多策略并排对照表、核心指标卡（区分实际利用率与占用率）、四态座位时间序列、座位热力图，以及 240 次正式主实验与敏感性分析图表。
-- **历史区**：自动扫描本地持久化实验记录，支持配置导出与结果 CSV 下载。
+- **结果区**：区分**主观察窗口（0~T）与清场疏散阶段（T~T+L）**独立指标卡，支持多策略并排对照表、四态座位时间序列、座位热力图、**分钟级 6×10 座位四态时间轴动态回放（支持双策略同分钟并排对比）**，以及带核心结论 KPI 卡、交互筛选与一键 ZIP 导出的 240 次主实验/敏感性/P3 调优仪表盘。
+- **历史区**：自动扫描本地持久化实验库（主实验、交互运行、敏感性与 P3 调优），支持按场景/策略筛选、页面内秒级恢复回放图表与时间轴，以及 `config.json` / 明细 CSV 下载。
 
 ## 4. 目录结构
 

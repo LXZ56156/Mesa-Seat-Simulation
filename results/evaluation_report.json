@@ -55,5 +55,30 @@
       "results\\charts\\sensitivity_held_idle_rate.png",
       "results\\charts\\sensitivity_hold_expired_students.png"
     ]
+  },
+  "p3_tuning": {
+    "holding_levels": [
+      10,
+      15,
+      20,
+      30
+    ],
+    "grace_levels": [
+      0,
+      5,
+      10,
+      15
+    ],
+    "cells": 16,
+    "best_cell": {
+      "holding_limit_minutes": 10,
+      "grace_minutes": 0,
+      "utilization_rate": 0.729185,
+      "student_abandonment_rate": 0.262921
+    },
+    "charts": [
+      "results\\charts\\p3_tuning_utilization_rate.png",
+      "results\\charts\\p3_tuning_student_abandonment_rate.png"
+    ]
   }
 }

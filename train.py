@@ -26,7 +26,13 @@ if str(SRC) not in sys.path:
 from seat_sim.config import load_config
 from seat_sim.experiments.persistence import ExperimentStore
 from seat_sim.experiments.runner import run_batch
-from seat_sim.experiments.sensitivity import DEFAULT_HOLDING_LIMITS, run_holding_sensitivity
+from seat_sim.experiments.sensitivity import (
+    DEFAULT_HOLDING_LIMITS,
+    DEFAULT_P3_GRACE_GRID,
+    DEFAULT_P3_HOLDING_GRID,
+    run_holding_sensitivity,
+    run_p3_2d_tuning,
+)
 
 
 def setup_logger(log_dir: Path) -> tuple[logging.Logger, Path]:
@@ -163,9 +169,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--mode",
-        choices=("main", "sensitivity", "all"),
+        choices=("main", "sensitivity", "p3_tuning", "all"),
         default="all",
-        help="运行模式：main=240次主实验，sensitivity=暂离期限敏感性，all=全部运行",
+        help="运行模式：main=240次主实验，sensitivity=暂离期限敏感性，p3_tuning=P3二维参数调优，all=全部运行",
     )
     parser.add_argument(
         "--holding-limits",
@@ -219,6 +225,28 @@ def main(argv: list[str] | None = None) -> int:
         logger.info(
             "敏感性实验完成：共 %d 个水平，耗时=%.2fs",
             len(levels),
+            time.perf_counter() - t0,
+        )
+
+    if args.mode in ("p3_tuning", "all"):
+        logger.info(
+            "开始 P3 二维参数调优实验：holding=%s，grace=%s（S3 × 10 种子）",
+            DEFAULT_P3_HOLDING_GRID,
+            DEFAULT_P3_GRACE_GRID,
+        )
+        t0 = time.perf_counter()
+        cells = run_p3_2d_tuning(
+            cfg,
+            args.out / "p3_tuning",
+            holding_limits=DEFAULT_P3_HOLDING_GRID,
+            grace_minutes_list=DEFAULT_P3_GRACE_GRID,
+            scenario_id="S3",
+            max_seeds=10,
+            persist=True,
+        )
+        logger.info(
+            "P3 二维参数调优完成：共 %d 个网格点，耗时=%.2fs",
+            len(cells),
             time.perf_counter() - t0,
         )
 
