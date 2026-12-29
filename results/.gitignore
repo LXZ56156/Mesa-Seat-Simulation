@@ -1,0 +1,5 @@
+# 忽略大体积原始实验库落盘文件，仅保留汇总表与图表供审阅
+main/
+sensitivity/
+ui_runs/
+*.lock

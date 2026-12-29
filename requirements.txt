@@ -1,0 +1,8 @@
+# Python >= 3.14 recommended (PEP 649 deferred annotations)
+mesa>=3.5.0
+streamlit>=1.40.0
+pandas>=2.2.0
+numpy>=2.0.0
+scipy>=1.14.0
+matplotlib>=3.9.0
+pytest>=8.0.0

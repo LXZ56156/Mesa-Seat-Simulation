@@ -1,0 +1,87 @@
+# 基于 Mesa 的自习室座位选择行为仿真、占座策略影响与座位利用率系统
+
+本项目为《计算机编程能力实训》项目 112，基于多智能体仿真框架 **Mesa** 与交互式数据应用框架 **Streamlit**，构建高校自习室学生选座、暂离占座、排队等待、预约签到与清场仿真系统，量化比较 4 种管理策略（P0～P3）在 3 类需求场景（S1～S3）下的资源利用率、等待时间、拥堵比例与稳定性。
+
+## 1. 开源项目与许可证说明
+
+| 开源项目 | 仓库地址 | 许可证 | 本项目中的用途 |
+|---|---|---|---|
+| **Mesa** (`3.5.5`) | https://github.com/projectmesa/mesa | Apache-2.0 | 多智能体（Agent/Model）建模、分钟级调度与数据采集 |
+| **Streamlit** (`1.69.0`) | https://github.com/streamlit/streamlit | Apache-2.0 | 四区交互式仿真界面、策略对比展示与历史记录导出 |
+
+官方示例复现证据（命令、日志与截图）保存在 `docs/framework/` 目录。
+
+## 2. 环境安装与运行要求
+
+> **重要版本说明**：核心仿真模块使用了 PEP 649 延迟求值类型注解，建议使用 **Python ≥ 3.14**（推荐 3.14.3 或 3.15.3；若需在 Python 3.12/3.13 下运行，需在 `src/seat_sim/` 顶部添加 `from __future__ import annotations`）。
+
+```powershell
+# 1. 创建虚拟环境（推荐使用 uv 或本地 Python 3.14+）
+uv venv .venv --python 3.14
+# 或 python -m venv .venv
+
+# 2. 安装依赖
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+## 3. 快速复现流程
+
+### 3.1 运行全部单元测试与异常边界测试
+```powershell
+.venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -v tests
+```
+
+### 3.2 运行 240 次主实验 + 暂离期限敏感性实验
+```powershell
+# 完整执行 3 场景 × 4 策略 × 20 种子主实验与 6 水平敏感性实验（支持断点续跑）
+.venv\Scripts\python.exe train.py --mode all
+```
+- 配置文件：`configs/main_experiment.json`
+- 落盘结果：`results/main/`、`results/sensitivity/`
+- 运行日志：`logs/train_*.log`
+- 自动导出的样例数据：`data_sample/`（数据说明见 `data_sample/data_card.md`）
+
+### 3.3 独立评估、配对检验与图表生成
+```powershell
+.venv\Scripts\python.exe evaluate.py --results results
+```
+- 导出汇总表：`results/summary_descriptive.csv`、`results/summary_paired.csv`、`results/summary_sensitivity.csv`、`results/evaluation_report.json`
+- 导出高清图表：`results/charts/`（时间序列、座位热力图、箱线图、多场景柱状对比图、敏感性曲线）
+
+### 3.4 启动 Streamlit 可视化交互应用
+```powershell
+.venv\Scripts\streamlit.exe run app.py
+```
+应用包含四个明确分区：
+- **输入区**：侧边栏集中配置场景预设、策略集合、布局行列、主窗口/清场时长、暂离期限、预约规则与随机种子，点击提交按钮后统一校验并运行。
+- **错误提示区**：对负数、超限、缺失、预约锁座超容量、概率之和超 1 等异常输入提供明确中文报错与修正建议。
+- **结果区**：展示多策略并排对照表、核心指标卡（区分实际利用率与占用率）、四态座位时间序列、座位热力图，以及 240 次正式主实验与敏感性分析图表。
+- **历史区**：自动扫描本地持久化实验记录，支持配置导出与结果 CSV 下载。
+
+## 4. 目录结构
+
+```text
+Mesa-Seat-Simulation/
+├── app.py                   # Streamlit 四区交互应用入口
+├── train.py                 # 240次主实验与敏感性实验运行入口
+├── evaluate.py              # 独立统计评估、配对检验与图表生成入口
+├── requirements.txt         # Python 依赖清单
+├── configs/                 # 正式实验配置（main_experiment.json）
+├── data_sample/             # 样例数据与 data_card.md
+├── src/seat_sim/
+│   ├── config.py            # 配置校验与指纹身份
+│   ├── simulation/          # Mesa 模型、学生、座位、自习室、队列、预约
+│   ├── strategies/          # P0~P3 策略规则、选座与预约裁决
+│   ├── experiments/         # 场景生成、批量执行、持久化、敏感性实验
+│   └── analysis/            # 采集器、指标、描述统计、配对检验、图表
+├── results/                 # 实验持久化库、汇总表与图表（运行后生成）
+├── logs/                    # 运行日志（运行后生成）
+├── tests/                   # 单元测试、集成测试与异常边界测试
+└── docs/                    # 任务书、设计报告、阶段验收报告与框架复现证据
+```
+
+## 5. 常见问题
+
+1. **导入时报 `NameError: name 'Seat' is not defined`**：当前 Python 版本低于 3.14，请切换到 Python 3.14+ 虚拟环境。
+2. **图表中文显示为方块**：`src/seat_sim/analysis/charts.py` 已内置 `Microsoft YaHei` / `SimHei` / `PingFang SC` 字体回退；如在无中文字体的精简 Linux 容器运行，请安装 `fonts-noto-cjk`。
+3. **重复运行 `train.py` 是否会覆盖已有实验？**：不会。`ExperimentStore` 默认开启断点续跑与写锁保护，已完成槽位直接跳过；若需从零重跑，请清理 `results/main/` 后再执行。
