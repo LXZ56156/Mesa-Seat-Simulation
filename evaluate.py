@@ -13,6 +13,7 @@ import argparse
 import csv
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -28,9 +29,13 @@ from seat_sim.analysis.charts import (
     plot_strategy_comparison_bar,
     save_figure,
 )
+from seat_sim.analysis.collector import RunData
 from seat_sim.analysis.descriptive import DescriptiveSummary, MetricKey, summarize_runs
 from seat_sim.analysis.paired import PairedComparison, compare_paired
-from seat_sim.experiments.persistence import ExperimentStore
+from seat_sim.analysis.statistics import ExperimentPlan, ExperimentRecord
+from seat_sim.config import ExperimentConfig
+from seat_sim.experiments._json_codec import PersistenceError, _decode, digest, unpack
+from seat_sim.experiments.persistence import ExperimentStore, Manifest
 
 METRIC_LABELS: dict[str, tuple[str, bool]] = {
     "utilization_rate": ("实际座位利用率", True),
@@ -57,11 +62,63 @@ def _write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, object]])
         writer.writerows(rows)
 
 
-def evaluate_main(main_dir: Path, out_dir: Path) -> dict[str, object]:
+def _load_store_fast(
+    store_dir: Path,
+    *,
+    load_data_predicate: Callable[[ExperimentRecord], bool] | None = None,
+) -> tuple[ExperimentConfig, ExperimentPlan, tuple[ExperimentRecord, ...], dict[str, RunData]]:
+    """快速只读加载 ExperimentStore：校验 config/manifest 与每个 attempt 的文件级 SHA-256，
+    仅解码 ExperimentRecord，并按需仅对绘图目标运行解码完整 RunData（避免全量重序列化 JSON）。"""
+    cfg = unpack((store_dir / "config.json").read_bytes(), "config", ExperimentConfig)
+    manifest = unpack((store_dir / "manifest.json").read_bytes(), "manifest", Manifest)
+    records: list[ExperimentRecord] = []
+    selected_data: dict[str, RunData] = {}
+    attempts_dir = store_dir / "attempts"
+
+    for att in manifest.attempts:
+        if not att.sha256:
+            continue
+        raw = (attempts_dir / f"{digest(att.run_id.encode())}.json").read_bytes()
+        if len(raw) != att.size or digest(raw) != att.sha256:
+            raise PersistenceError(f"Attempt SHA-256 不一致: {att.run_id}")
+        obj = json.loads(raw.decode("utf-8"))
+        payload = obj["payload"]
+        rec = _decode(payload["record"], ExperimentRecord)
+        records.append(rec)
+        if load_data_predicate is not None and load_data_predicate(rec) and payload.get("data") is not None:
+            selected_data[rec.identity.run_id] = _decode(payload["data"], RunData)
+
+    return cfg, manifest.plan, tuple(records), selected_data
+
+
+def evaluate_main(main_dir: Path, out_dir: Path, *, verify_full: bool = False) -> dict[str, object]:
     """评估主实验并导出描述统计、配对检验与全套图表。"""
-    store = ExperimentStore.open(main_dir)
-    batch = store.load_batch()
-    cfg = store.config
+    if verify_full:
+        store = ExperimentStore.open(main_dir)
+        batch = store.load_batch()
+        cfg = store.config
+        plan = batch.plan
+        records = batch.records
+        first_seed = cfg.seeds[0]
+        selected_data = {
+            o.record.identity.run_id: o.data
+            for o in batch.outcomes
+            if o.record.identity.scenario_id == "S3"
+            and o.record.identity.strategy_id in ("P0", "P1", "P3")
+            and o.record.identity.seed == first_seed
+            and o.data is not None
+        }
+    else:
+        cfg_preview = unpack((main_dir / "config.json").read_bytes(), "config", ExperimentConfig)
+        first_seed = cfg_preview.seeds[0]
+        cfg, plan, records, selected_data = _load_store_fast(
+            main_dir,
+            load_data_predicate=lambda r: (
+                r.identity.scenario_id == "S3"
+                and r.identity.strategy_id in ("P0", "P1", "P3")
+                and r.identity.seed == first_seed
+            ),
+        )
     charts_dir = out_dir / "charts"
     charts_dir.mkdir(parents=True, exist_ok=True)
 
@@ -72,9 +129,9 @@ def evaluate_main(main_dir: Path, out_dir: Path) -> dict[str, object]:
 
     for metric in cfg.metrics:
         summaries = summarize_runs(
-            batch.records,
+            records,
             metric,
-            plan=batch.plan,
+            plan=plan,
             confidence_level=cfg.confidence_level,
         )
         summaries_by_name[metric.name] = summaries
@@ -99,11 +156,11 @@ def evaluate_main(main_dir: Path, out_dir: Path) -> dict[str, object]:
         paired_list: list[PairedComparison] = []
         for candidate in ("P1", "P2", "P3"):
             comps = compare_paired(
-                batch.records,
+                records,
                 metric,
                 baseline="P0",
                 candidate=candidate,
-                plan=batch.plan,
+                plan=plan,
                 confidence_level=cfg.confidence_level,
             )
             paired_list.extend(comps)
@@ -160,28 +217,28 @@ def evaluate_main(main_dir: Path, out_dir: Path) -> dict[str, object]:
                 generated_charts.append(str(save_figure(fig, charts_dir / f"box_{sc}_{key}.png")))
 
     # 3. 典型单次运行时间序列与座位热力图（S3 场景 P0 vs P1 vs P3，首个种子）
-    first_seed = cfg.seeds[0]
     scene_dims = {(s.scenario_id, s.strategy_id): (s.rows, s.columns) for s in cfg.scenarios}
     for sid in ("P0", "P1", "P3"):
-        out = next(
+        rec = next(
             (
-                o
-                for o in batch.outcomes
-                if o.record.identity.scenario_id == "S3"
-                and o.record.identity.strategy_id == sid
-                and o.record.identity.seed == first_seed
-                and o.data is not None
+                r
+                for r in records
+                if r.identity.scenario_id == "S3"
+                and r.identity.strategy_id == sid
+                and r.identity.seed == first_seed
+                and r.identity.run_id in selected_data
             ),
             None,
         )
-        if out is not None and out.data is not None:
+        if rec is not None:
+            run_data = selected_data[rec.identity.run_id]
             rows, cols = scene_dims[("S3", sid)]
             fig_ts = plot_run_timeseries(
-                out.data, title=f"场景 S3 · 策略 {sid} (seed={first_seed}) 座位状态与排队时间序列"
+                run_data, title=f"场景 S3 · 策略 {sid} (seed={first_seed}) 座位状态与排队时间序列"
             )
             generated_charts.append(str(save_figure(fig_ts, charts_dir / f"timeseries_S3_{sid}.png")))
             fig_hm = plot_seat_heatmap(
-                out.data,
+                run_data,
                 rows=rows,
                 columns=cols,
                 mode="utilization",
@@ -204,7 +261,7 @@ def evaluate_main(main_dir: Path, out_dir: Path) -> dict[str, object]:
 
     return {
         "experiment_id": cfg.experiment_id,
-        "total_records": len(batch.records),
+        "total_records": len(records),
         "descriptive_rows": len(desc_rows),
         "paired_rows": len(paired_rows),
         "best_by_scenario": best_by_scenario,
@@ -213,7 +270,7 @@ def evaluate_main(main_dir: Path, out_dir: Path) -> dict[str, object]:
     }
 
 
-def evaluate_sensitivity(sens_dir: Path, out_dir: Path) -> dict[str, object] | None:
+def evaluate_sensitivity(sens_dir: Path, out_dir: Path, *, verify_full: bool = False) -> dict[str, object] | None:
     """评估暂离保留期限敏感性实验并生成敏感性曲线。"""
     if not sens_dir.exists():
         return None
@@ -238,10 +295,14 @@ def evaluate_sensitivity(sens_dir: Path, out_dir: Path) -> dict[str, object] | N
     for ldir in level_dirs:
         limit = int(ldir.name.removeprefix("holding_").removesuffix("m"))
         levels.append(limit)
-        store = ExperimentStore.open(ldir)
-        batch = store.load_batch()
+        if verify_full:
+            store = ExperimentStore.open(ldir)
+            batch = store.load_batch()
+            lcfg, lplan, lrecords = store.config, batch.plan, batch.records
+        else:
+            lcfg, lplan, lrecords, _ = _load_store_fast(ldir)
         for metric in target_metrics:
-            sums = summarize_runs(batch.records, metric, plan=batch.plan, confidence_level=store.config.confidence_level)
+            sums = summarize_runs(lrecords, metric, plan=lplan, confidence_level=lcfg.confidence_level)
             for s in sums:
                 rows.append({
                     "holding_limit_minutes": limit,
@@ -280,6 +341,7 @@ def evaluate_sensitivity(sens_dir: Path, out_dir: Path) -> dict[str, object] | N
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="自习室仿真实验独立评估与图表生成")
     parser.add_argument("--results", type=Path, default=ROOT / "results", help="结果根目录")
+    parser.add_argument("--verify-full", action="store_true", help="启用全量 RunOutcome 重算校验（较慢）")
     return parser.parse_args(argv)
 
 
@@ -290,8 +352,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"错误：未找到主实验结果库 {main_dir}，请先运行 python train.py", file=sys.stderr)
         return 1
 
-    report: dict[str, object] = {"main": evaluate_main(main_dir, args.results)}
-    sens_report = evaluate_sensitivity(args.results / "sensitivity", args.results)
+    report: dict[str, object] = {"main": evaluate_main(main_dir, args.results, verify_full=args.verify_full)}
+    sens_report = evaluate_sensitivity(args.results / "sensitivity", args.results, verify_full=args.verify_full)
     if sens_report is not None:
         report["sensitivity"] = sens_report
 

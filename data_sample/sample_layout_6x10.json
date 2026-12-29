@@ -1,0 +1,67 @@
+{
+  "capacity": 12,
+  "main_minutes": 30,
+  "clearance_limit": 20,
+  "seats": [
+    {
+      "seat_id": 0,
+      "row": 0,
+      "column": 0
+    },
+    {
+      "seat_id": 1,
+      "row": 0,
+      "column": 1
+    },
+    {
+      "seat_id": 2,
+      "row": 0,
+      "column": 2
+    },
+    {
+      "seat_id": 3,
+      "row": 0,
+      "column": 3
+    },
+    {
+      "seat_id": 4,
+      "row": 1,
+      "column": 0
+    },
+    {
+      "seat_id": 5,
+      "row": 1,
+      "column": 1
+    },
+    {
+      "seat_id": 6,
+      "row": 1,
+      "column": 2
+    },
+    {
+      "seat_id": 7,
+      "row": 1,
+      "column": 3
+    },
+    {
+      "seat_id": 8,
+      "row": 2,
+      "column": 0
+    },
+    {
+      "seat_id": 9,
+      "row": 2,
+      "column": 1
+    },
+    {
+      "seat_id": 10,
+      "row": 2,
+      "column": 2
+    },
+    {
+      "seat_id": 11,
+      "row": 2,
+      "column": 3
+    }
+  ]
+}

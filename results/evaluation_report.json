@@ -1,0 +1,59 @@
+{
+  "main": {
+    "experiment_id": "exp-main-240-v1",
+    "total_records": 240,
+    "descriptive_rows": 156,
+    "paired_rows": 117,
+    "best_by_scenario": {
+      "S1": {
+        "best_candidate_by_utilization": "P1",
+        "utilization_gain_pp": 0.0,
+        "p_value": null
+      },
+      "S2": {
+        "best_candidate_by_utilization": "P1",
+        "utilization_gain_pp": 4.681,
+        "p_value": 0.0
+      },
+      "S3": {
+        "best_candidate_by_utilization": "P1",
+        "utilization_gain_pp": 10.051,
+        "p_value": 0.0
+      }
+    },
+    "charts": [
+      "results\\charts\\bar_utilization_rate.png",
+      "results\\charts\\bar_average_waiting_time.png",
+      "results\\charts\\bar_congestion_rate.png",
+      "results\\charts\\bar_student_abandonment_rate.png",
+      "results\\charts\\box_S2_utilization_rate.png",
+      "results\\charts\\box_S2_average_waiting_time.png",
+      "results\\charts\\box_S3_utilization_rate.png",
+      "results\\charts\\box_S3_average_waiting_time.png",
+      "results\\charts\\timeseries_S3_P0.png",
+      "results\\charts\\heatmap_S3_P0.png",
+      "results\\charts\\timeseries_S3_P1.png",
+      "results\\charts\\heatmap_S3_P1.png",
+      "results\\charts\\timeseries_S3_P3.png",
+      "results\\charts\\heatmap_S3_P3.png"
+    ],
+    "has_s2_s3_gain": true
+  },
+  "sensitivity": {
+    "levels": [
+      0,
+      10,
+      20,
+      30,
+      45,
+      60
+    ],
+    "rows": 48,
+    "charts": [
+      "results\\charts\\sensitivity_utilization_rate.png",
+      "results\\charts\\sensitivity_average_waiting_time.png",
+      "results\\charts\\sensitivity_held_idle_rate.png",
+      "results\\charts\\sensitivity_hold_expired_students.png"
+    ]
+  }
+}
