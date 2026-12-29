@@ -49,10 +49,9 @@ def setup_logger(log_dir: Path) -> tuple[logging.Logger, Path]:
     return logger, log_file
 
 
-def export_data_samples(store: ExperimentStore, sample_dir: Path, logger: logging.Logger) -> None:
-    """从已完成的主实验库中抽取典型样例导出到 data_sample/ 供查阅与核验。"""
+def export_data_samples(batch, sample_dir: Path, logger: logging.Logger) -> None:
+    """从已完成的主实验批次中抽取典型样例导出到 data_sample/ 供查阅与核验。"""
     sample_dir.mkdir(parents=True, exist_ok=True)
-    batch = store.load_batch()
     picked = None
     for out in batch.outcomes:
         ident = out.record.identity
@@ -114,7 +113,7 @@ def export_data_samples(store: ExperimentStore, sample_dir: Path, logger: loggin
     logger.info("已导出样例数据至 %s", sample_dir)
 
 
-def run_main_experiment(config_path: Path, out_dir: Path, logger: logging.Logger) -> ExperimentStore:
+def run_main_experiment(config_path: Path, out_dir: Path, logger: logging.Logger):
     """加载主配置并通过 ExperimentStore 运行全部槽位（支持续跑）。"""
     cfg = load_config(config_path)
     total_slots = len(cfg.scenarios) * len(cfg.seeds)
@@ -130,9 +129,10 @@ def run_main_experiment(config_path: Path, out_dir: Path, logger: logging.Logger
         store = ExperimentStore.open(out_dir, expected_config=cfg)
         logger.info("检测到已有实验库，执行断点续跑：%s", out_dir)
         manifest = store.resume()
+        batch = store.load_batch()
     else:
         store = ExperimentStore.create(out_dir, cfg)
-        logger.info("已创建实验库，开始批量执行 240 次仿真：%s", out_dir)
+        logger.info("已创建实验库，开始批量执行 %d 次仿真：%s", total_slots, out_dir)
         batch = run_batch(cfg)
         manifest = store.save_batch(batch, expected_revision=0)
     elapsed = time.perf_counter() - t0
@@ -144,7 +144,7 @@ def run_main_experiment(config_path: Path, out_dir: Path, logger: logging.Logger
         total_slots,
         elapsed,
     )
-    return store
+    return store, batch
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -194,8 +194,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.mode in ("main", "all"):
-        store = run_main_experiment(args.config, args.out / "main", logger)
-        export_data_samples(store, ROOT / "data_sample", logger)
+        _store, batch = run_main_experiment(args.config, args.out / "main", logger)
+        export_data_samples(batch, ROOT / "data_sample", logger)
 
     if args.mode in ("sensitivity", "all"):
         try:

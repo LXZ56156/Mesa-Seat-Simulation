@@ -76,8 +76,8 @@ def validate_ui_inputs(
         errors.append("列数 columns 必须在 1~30 之间。")
     if T < 10 or T > 720:
         errors.append("主观察窗口 T 必须在 10~720 分钟之间。")
-    if L < 0 or L > 360:
-        errors.append("清场保护上限 L 必须在 0~360 分钟之间。")
+    if L < 0 or L > 720:
+        errors.append("清场保护上限 L 必须在 0~720 分钟之间。")
     if seed < 0:
         errors.append("随机种子 seed 不能为负数。")
     if not strategies:
@@ -323,15 +323,29 @@ def _render_batch_evaluation_tab() -> None:
     charts_dir = RESULTS_ROOT / "charts"
     if charts_dir.exists():
         st.markdown("**关键对比图表**")
-        for fname, caption in (
+        all_charts = (
             ("bar_utilization_rate.png", "多场景策略对比 — 实际座位利用率"),
             ("bar_average_waiting_time.png", "多场景策略对比 — 平均首次等待时间"),
+            ("bar_congestion_rate.png", "多场景策略对比 — 拥堵比例"),
+            ("bar_student_abandonment_rate.png", "多场景策略对比 — 学生放弃率"),
             ("box_S3_utilization_rate.png", "高需求场景 S3 — 20 种子实际利用率箱线图"),
+            ("box_S3_average_waiting_time.png", "高需求场景 S3 — 20 种子平均等待箱线图"),
+            ("timeseries_S3_P0.png", "高需求场景 S3 · P0 基线时间序列"),
+            ("timeseries_S3_P1.png", "高需求场景 S3 · P1 暂离限时时间序列"),
+            ("timeseries_S3_P3.png", "高需求场景 S3 · P3 综合策略时间序列"),
+            ("heatmap_S3_P0.png", "高需求场景 S3 · P0 座位热力图"),
+            ("heatmap_S3_P3.png", "高需求场景 S3 · P3 座位热力图"),
             ("sensitivity_utilization_rate.png", "暂离保留期限敏感性曲线 — 实际座位利用率"),
-        ):
-            img = charts_dir / fname
-            if img.exists():
-                st.image(str(img), caption=caption, width="stretch")
+            ("sensitivity_held_idle_rate.png", "暂离保留期限敏感性曲线 — 暂离占座闲置占比"),
+            ("sensitivity_average_waiting_time.png", "暂离保留期限敏感性曲线 — 平均首次等待时间"),
+            ("sensitivity_hold_expired_students.png", "暂离保留期限敏感性曲线 — 暂离失座人数"),
+        )
+        available = [(f, c) for f, c in all_charts if (charts_dir / f).exists()]
+        if available:
+            cols = st.columns(2)
+            for idx, (fname, caption) in enumerate(available):
+                with cols[idx % 2]:
+                    st.image(str(charts_dir / fname), caption=caption, width="stretch")
 
     if sens_csv.exists():
         sens_df = pd.read_csv(sens_csv)
@@ -359,8 +373,8 @@ def _render_history_tab() -> None:
         try:
             cfg_raw = json.loads((p / "config.json").read_text(encoding="utf-8"))
             man_raw = json.loads((p / "manifest.json").read_text(encoding="utf-8"))
-            cfg_data = cfg_raw.get("data", cfg_raw)
-            man_data = man_raw.get("data", man_raw)
+            cfg_data = cfg_raw.get("payload", cfg_raw)
+            man_data = man_raw.get("payload", man_raw)
             attempts = man_data.get("attempts", [])
             records.append({
                 "实验目录": p.name,
@@ -405,7 +419,7 @@ def main() -> None:
             columns = col_c.number_input("自习室列数", value=10, step=1)
             col_t, col_l = st.columns(2)
             T = col_t.number_input("主窗口 T (分钟)", value=180, step=10)
-            L = col_l.number_input("清场上限 L (分钟)", value=120, step=10)
+            L = col_l.number_input("清场上限 L (分钟)", value=360, step=30)
             seed = st.number_input("随机种子 seed", value=1001, step=1)
             holding_limit = st.number_input("P1/P3 暂离限时 (分钟)", value=20, step=5)
             max_locks = st.number_input("P2/P3 最大预约锁座数", value=30, step=5)

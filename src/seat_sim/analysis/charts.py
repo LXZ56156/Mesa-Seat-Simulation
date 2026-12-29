@@ -45,7 +45,7 @@ def save_figure(fig: Figure, path: str | Path, *, dpi: int = 160) -> Path:
     """将图表保存为 PNG 并关闭图像句柄以释放内存。"""
     out = Path(path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(out, dpi=dpi, bbox_inches="tight", facecolor="white")
+    fig.savefig(out, dpi=dpi, facecolor="white")
     plt.close(fig)
     return out
 
@@ -72,7 +72,7 @@ def plot_run_timeseries(run_data: RunData, *, title: str | None = None) -> Figur
         queue_len.append(len(rec.snapshot.queue))
 
     fig, (ax1, ax2) = plt.subplots(
-        2, 1, figsize=(10, 6.2), sharex=True, gridspec_kw={"height_ratios": [2.2, 1.0]}
+        2, 1, figsize=(10, 6.2), sharex=True, gridspec_kw={"height_ratios": [2.2, 1.0]}, layout="constrained"
     )
     if minutes:
         ax1.stackplot(
@@ -109,7 +109,6 @@ def plot_run_timeseries(run_data: RunData, *, title: str | None = None) -> Figur
     ax2.set_ylim(bottom=0)
     ax2.legend(loc="upper right", fontsize=8.5)
     ax2.grid(axis="y", linestyle=":", alpha=0.5)
-    fig.tight_layout()
     return fig
 
 
@@ -135,7 +134,7 @@ def plot_seat_heatmap(
                 grid[seat.row, seat.column] += 1.0
     grid = (grid / denom) * 100.0
 
-    fig, ax = plt.subplots(figsize=(max(7.2, columns * 0.72), max(4.2, rows * 0.65)))
+    fig, ax = plt.subplots(figsize=(max(7.2, columns * 0.72), max(4.2, rows * 0.65)), layout="constrained")
     cmap = "YlGnBu" if mode == "utilization" else "YlOrRd"
     im = ax.imshow(grid, cmap=cmap, vmin=0.0, vmax=100.0, aspect="auto")
     cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
@@ -153,7 +152,6 @@ def plot_seat_heatmap(
     ax.set_ylabel("行号")
     default_label = "实际学习使用率" if mode == "utilization" else "占座/预约闲置占比"
     ax.set_title(title or f"自习室座位空间热力图 — {default_label} ({phase} 阶段)")
-    fig.tight_layout()
     return fig
 
 
@@ -174,7 +172,7 @@ def plot_strategy_boxplot(
     data = [[pt.value * scale for pt in by_strategy[sid].samples] for sid in ordered]
     labels = [STRATEGY_LABELS.get(sid, sid) for sid in ordered]
 
-    fig, ax = plt.subplots(figsize=(8.6, 4.8))
+    fig, ax = plt.subplots(figsize=(8.6, 4.8), layout="constrained")
     if data:
         bp = ax.boxplot(data, tick_labels=labels, patch_artist=True, widths=0.52)
         for patch, sid in zip(bp["boxes"], ordered):
@@ -192,7 +190,6 @@ def plot_strategy_boxplot(
     ax.set_ylabel(f"{metric_label} (%)" if as_percent else metric_label)
     ax.set_title(title or f"场景 {scenario_id} 多策略分布箱线图 — {metric_label}")
     ax.grid(axis="y", linestyle=":", alpha=0.55)
-    fig.tight_layout()
     return fig
 
 
@@ -210,7 +207,7 @@ def plot_strategy_comparison_bar(
     lookup = {(s.group.scenario_id, s.group.strategy_id): s for s in summaries}
     scale = 100.0 if as_percent else 1.0
 
-    fig, ax = plt.subplots(figsize=(9.5, 5.0))
+    fig, ax = plt.subplots(figsize=(9.5, 5.0), layout="constrained")
     x = np.arange(len(scenarios))
     width = 0.76 / max(len(strategies), 1)
 
@@ -233,14 +230,15 @@ def plot_strategy_comparison_bar(
             alpha=0.88,
         )
         for bar, val in zip(bars, means):
-            ax.text(
-                bar.get_x() + bar.get_width() / 2.0,
-                bar.get_height() + (max(stds) * 0.08 if any(stds) else 0.4),
-                f"{val:.1f}",
-                ha="center",
-                va="bottom",
-                fontsize=7.8,
-            )
+            if val > 0:
+                ax.text(
+                    bar.get_x() + bar.get_width() / 2.0,
+                    bar.get_height(),
+                    f"{val:.1f}",
+                    ha="center",
+                    va="bottom",
+                    fontsize=7.8,
+                )
 
     ax.set_xticks(x, scenarios)
     ax.set_xlabel("需求场景")
@@ -248,7 +246,6 @@ def plot_strategy_comparison_bar(
     ax.set_title(title or f"多场景策略对比（均值 ± 标准差）— {metric_label}")
     ax.legend(loc="upper left", ncol=2, fontsize=8.5)
     ax.grid(axis="y", linestyle=":", alpha=0.55)
-    fig.tight_layout()
     return fig
 
 
@@ -265,7 +262,7 @@ def plot_sensitivity_curve(
     scale = 100.0 if as_percent else 1.0
     palette = ["#2563eb", "#dc2626", "#059669", "#d97706"]
 
-    fig, ax = plt.subplots(figsize=(8.8, 4.8))
+    fig, ax = plt.subplots(figsize=(8.8, 4.8), layout="constrained")
     x = np.array(levels, dtype=float)
     for idx, (scenario_id, (means, stds)) in enumerate(series_by_scenario.items()):
         color = palette[idx % len(palette)]
@@ -280,5 +277,4 @@ def plot_sensitivity_curve(
     ax.set_title(title or f"暂离保留期限敏感性分析 — {metric_label}")
     ax.legend(loc="best", fontsize=9)
     ax.grid(True, linestyle=":", alpha=0.55)
-    fig.tight_layout()
     return fig
