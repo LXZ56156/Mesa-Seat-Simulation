@@ -17,6 +17,10 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 
@@ -243,6 +247,14 @@ def _metric_val(metrics_obj, name: str, scope: str = "main") -> float | None:
     return None
 
 
+def _show_fig(fig) -> None:
+    """渲染 Matplotlib 图表并立即关闭 Figure 释放内存，防止长时演示句柄泄漏。"""
+    try:
+        st.pyplot(fig, clear_figure=True)
+    finally:
+        plt.close(fig)
+
+
 def _record_status(rec: ExperimentRecord) -> str:
     st_obj = getattr(getattr(rec, "metrics", None), "status", None)
     if st_obj is None:
@@ -339,7 +351,7 @@ def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> N
     col_left, col_right = st.columns(2)
     with col_left:
         fig_ts = plot_run_timeseries(out.data)
-        st.pyplot(fig_ts, clear_figure=True)
+        _show_fig(fig_ts)
     with col_right:
         hm_mode = st.radio(
             "热力图模式",
@@ -348,17 +360,21 @@ def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> N
             horizontal=True,
         )
         fig_hm = plot_seat_heatmap(out.data, rows=rows, columns=columns, mode=hm_mode)
-        st.pyplot(fig_hm, clear_figure=True)
+        _show_fig(fig_hm)
 
     # 分钟级座位四态时间轴动态回放（支持同分钟双策略并排对比）
     st.markdown("---")
     st.subheader("自习室座位实时四态 · 分钟级时间轴回放")
     max_step = max(len(o.data.intervals) - 1 for o in valid_outcomes if o.data is not None)
+    slider_max = max(max_step, 1)
+    if "live_playback_slider" not in st.session_state:
+        st.session_state["live_playback_slider"] = min(60, slider_max)
+    elif st.session_state["live_playback_slider"] > slider_max:
+        st.session_state["live_playback_slider"] = slider_max
     minute_t = st.slider(
         "拖动时间轴查看第 t 分钟全教室座位状态（支持主窗口与清场期）",
         min_value=0,
-        max_value=max(max_step, 1),
-        value=min(60, max(max_step, 1)),
+        max_value=slider_max,
         key="live_playback_slider",
     )
 
@@ -375,7 +391,7 @@ def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> N
             left_out = valid_outcomes[left_idx]
             assert left_out.data is not None
             fig_l = plot_seat_snapshot(left_out.data, rows=rows, columns=columns, minute=minute_t)
-            st.pyplot(fig_l, clear_figure=True)
+            _show_fig(fig_l)
         with pcol2:
             right_idx = st.selectbox(
                 "右侧对比策略",
@@ -387,10 +403,10 @@ def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> N
             right_out = valid_outcomes[right_idx]
             assert right_out.data is not None
             fig_r = plot_seat_snapshot(right_out.data, rows=rows, columns=columns, minute=minute_t)
-            st.pyplot(fig_r, clear_figure=True)
+            _show_fig(fig_r)
     else:
         fig_snap = plot_seat_snapshot(out.data, rows=rows, columns=columns, minute=minute_t)
-        st.pyplot(fig_snap, clear_figure=True)
+        _show_fig(fig_snap)
 
     st.download_button(
         "下载本次对比结果 CSV",
@@ -532,13 +548,17 @@ def _render_batch_evaluation_tab() -> None:
     st.dataframe(filtered_desc, width="stretch", hide_index=True)
 
     if not paired_df.empty:
+        cand_filter = [s for s in st_filter if s != "P0"]
         filtered_paired = paired_df[
             paired_df["scenario_id"].isin(sc_filter)
-            & paired_df["candidate"].isin([s for s in st_filter if s != "P0"] or ["P1", "P2", "P3"])
+            & paired_df["candidate"].isin(cand_filter)
             & paired_df["metric"].isin(m_filter)
         ]
         st.markdown("**配对比较（P1 / P2 / P3 vs P0 Baseline）**")
-        st.dataframe(filtered_paired, width="stretch", hide_index=True)
+        if filtered_paired.empty:
+            st.info("当前筛选条件下无配对比较行（请至少勾选 P1 / P2 / P3 中的一个候选策略）。")
+        else:
+            st.dataframe(filtered_paired, width="stretch", hide_index=True)
 
     charts_dir = RESULTS_ROOT / "charts"
     if charts_dir.exists():
@@ -794,17 +814,19 @@ def _render_history_tab() -> None:
                 _render_phase_cards(picked_rec, run_data)
                 hc1, hc2 = st.columns(2)
                 with hc1:
-                    st.pyplot(plot_run_timeseries(run_data), clear_figure=True)
+                    _show_fig(plot_run_timeseries(run_data))
                 with hc2:
-                    st.pyplot(
+                    _show_fig(
                         plot_seat_heatmap(run_data, rows=scene_meta.rows, columns=scene_meta.columns, mode="utilization"),
-                        clear_figure=True,
                     )
                 max_m = max(len(run_data.intervals) - 1, 1)
-                hm_t = st.slider("历史运行分钟级座位快照", 0, max_m, value=min(60, max_m), key="hist_snap_slider")
-                st.pyplot(
+                if "hist_snap_slider" not in st.session_state:
+                    st.session_state["hist_snap_slider"] = min(60, max_m)
+                elif st.session_state["hist_snap_slider"] > max_m:
+                    st.session_state["hist_snap_slider"] = max_m
+                hm_t = st.slider("历史运行分钟级座位快照", 0, max_m, key="hist_snap_slider")
+                _show_fig(
                     plot_seat_snapshot(run_data, rows=scene_meta.rows, columns=scene_meta.columns, minute=hm_t),
-                    clear_figure=True,
                 )
 
 
