@@ -13,7 +13,6 @@ import io
 import json
 import sys
 import zipfile
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,13 +33,9 @@ from seat_sim.analysis.charts import (
     plot_run_timeseries,
     plot_seat_heatmap,
     plot_seat_snapshot,
-    plot_sensitivity_curve,
-    plot_strategy_boxplot,
-    plot_strategy_comparison_bar,
 )
 from seat_sim.analysis.collector import RunData
-from seat_sim.analysis.descriptive import MetricKey, summarize_runs
-from seat_sim.analysis.paired import compare_paired
+from seat_sim.analysis.descriptive import MetricKey
 from seat_sim.analysis.statistics import ExperimentRecord
 from seat_sim.config import (
     AbsenceSpec,
@@ -49,7 +44,6 @@ from seat_sim.config import (
     Period,
     ReservationDemandSpec,
     ScenarioConfig,
-    load_config,
     validate_config,
 )
 from seat_sim.experiments._json_codec import _decode, digest, unpack
@@ -741,6 +735,8 @@ def _render_history_tab() -> None:
             try:
                 st.session_state["loaded_history_path"] = str(chosen_path)
                 st.session_state["loaded_history_data"] = _fast_load_history_records(str(chosen_path))
+                for _k in ("hist_sc_sel", "hist_st_sel", "hist_run_pick", "hist_snap_slider"):
+                    st.session_state.pop(_k, None)
             except Exception as exc:
                 st.error(f"恢复历史实验库失败：{exc}")
                 return

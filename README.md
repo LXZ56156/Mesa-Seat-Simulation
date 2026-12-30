@@ -36,7 +36,7 @@ uv venv .venv --python 3.12
 ```powershell
 .venv\Scripts\python.exe -B -m pytest -p no:cacheprovider -q tests
 ```
-当前全量测试 **471 / 471 通过**（含原内核 453 项单元测试 + 新增 18 项端到端、并行确定性等价、压力测试与 UI 边界校验测试，0 警告）。
+当前全量测试 **472 / 472 通过**（含原内核 453 项单元测试 + 新增 19 项端到端、Streamlit 真实点击回归、并行确定性等价、压力测试与 UI 边界校验测试，0 警告）。
 
 ### 3.2 运行四套批量仿真实验（共 790 次，支持多核并行与断点续跑）
 ```powershell
@@ -144,7 +144,7 @@ Mesa-Seat-Simulation/
 │   └── analysis/            # 采集器、指标、描述统计、配对检验、高清图表
 ├── results/                 # 汇总表 CSV、evaluation_report.json、23 张高清图与本地实验库
 ├── logs/                    # 运行日志（运行后生成）
-├── tests/                   # 471 项单元测试、集成测试、并行等价与异常边界测试
+├── tests/                   # 472 项单元测试、集成测试、UI 端到端回归与异常边界测试
 └── docs/                    # 任务书、设计报告、阶段验收报告、框架复现证据与界面截图
 ```
 
