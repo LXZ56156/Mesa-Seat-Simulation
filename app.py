@@ -216,16 +216,38 @@ def _metric_val(metrics_obj, name: str, scope: str = "main") -> float | None:
     if metrics_obj is None:
         return None
     if scope == "main":
-        if name == "average_waiting_time":
-            return metrics_obj.main.average_waiting_time.value
-        item = metrics_obj.main.values.get(name)
-        return item.value if item is not None else None
-    if scope == "clearance" and metrics_obj.clearance is not None:
+        phase = getattr(metrics_obj, "main", None)
+        if phase is None:
+            return None
+        for item in getattr(phase, "metrics", ()):
+            if item.name == name:
+                return float(item.value) if item.value is not None else None
+        return None
+    if scope == "clearance":
+        cl = getattr(metrics_obj, "clearance", None)
+        if cl is None:
+            return None
         if name == "evacuation_minutes":
-            return metrics_obj.clearance.evacuation_minutes.value
-        item = metrics_obj.clearance.values.get(name)
-        return item.value if item is not None else None
+            val = getattr(cl, "evacuation_minutes", None)
+            return float(val) if val is not None else None
+        pm = getattr(cl, "phase_metrics", None)
+        if pm is not None:
+            for item in getattr(pm, "metrics", ()):
+                if item.name == name:
+                    return float(item.value) if item.value is not None else None
+        return None
+    if scope == "run":
+        for item in getattr(metrics_obj, "run", ()):
+            if item.name == name:
+                return float(item.value) if item.value is not None else None
     return None
+
+
+def _record_status(rec: ExperimentRecord) -> str:
+    st_obj = getattr(getattr(rec, "metrics", None), "status", None)
+    if st_obj is None:
+        return "UNKNOWN"
+    return getattr(st_obj, "value", str(st_obj))
 
 
 def _render_phase_cards(out_record: ExperimentRecord, run_data: RunData) -> None:
@@ -252,7 +274,7 @@ def _render_phase_cards(out_record: ExperimentRecord, run_data: RunData) -> None
     b_held = sum(1 for s in boundary_snap.seats if s.state == SeatState.HELD) if boundary_snap else 0
     b_res = sum(1 for s in boundary_snap.seats if s.state == SeatState.RESERVED) if boundary_snap else 0
     b_q = len(boundary_snap.queue) if boundary_snap else 0
-    status_text = getattr(out_record.status, "value", str(out_record.status))
+    status_text = _record_status(out_record)
 
     st.markdown("**清场疏散阶段指标（主窗口截止后 T ~ T+L 分钟）**")
     k1, k2, k3, k4, k5 = st.columns(5)
@@ -378,6 +400,7 @@ def _render_single_and_compare(batch: BatchResult, rows: int, columns: int) -> N
     )
 
 
+@st.cache_data(show_spinner=False)
 def _build_results_zip_bytes() -> bytes:
     """将 results/ 下的所有 CSV 汇总表、evaluation_report.json 与 charts/*.png 打包为内存 ZIP。"""
     buf = io.BytesIO()
@@ -401,8 +424,8 @@ def _build_results_zip_bytes() -> bytes:
 
 
 def _render_batch_evaluation_tab() -> None:
-    """展示已落盘的 240 次主实验、敏感性分析与 P3 二维调优仪表盘。"""
-    st.subheader("正式 240 次主实验、敏感性分析与 P3 参数调优仪表盘")
+    """展示已落盘的 790 次主实验、敏感性分析、P3 二维调优与极端压力测试仪表盘。"""
+    st.subheader("正式 790 次批量实验、参数调优与极端压力测试仪表盘")
     desc_csv = RESULTS_ROOT / "summary_descriptive.csv"
     paired_csv = RESULTS_ROOT / "summary_paired.csv"
     sens_csv = RESULTS_ROOT / "summary_sensitivity.csv"
@@ -565,8 +588,30 @@ def _render_batch_evaluation_tab() -> None:
         st.dataframe(sens_df, width="stretch", hide_index=True)
 
 
-def _fast_load_history_records(store_dir: Path) -> tuple[ExperimentConfig, list[ExperimentRecord]]:
+def _extract_record_dict_fast(fpath: Path) -> dict:
+    """优先从规范化 attempt JSON 尾部 64KB 提取 payload.record，失败时回退全量解析。"""
+    size = fpath.stat().st_size
+    if size > 65536:
+        with fpath.open("rb") as fp:
+            fp.seek(size - 65536)
+            tail = fp.read().decode("utf-8", errors="ignore")
+        needle = '"record":'
+        idx = tail.rfind(needle)
+        if idx != -1:
+            try:
+                rec_obj, _ = json.JSONDecoder().raw_decode(tail[idx + len(needle):].lstrip())
+                if isinstance(rec_obj, dict) and "identity" in rec_obj and "metrics" in rec_obj:
+                    return rec_obj
+            except json.JSONDecodeError:
+                pass
+    obj = json.loads(fpath.read_text(encoding="utf-8"))
+    return obj["payload"]["record"]
+
+
+@st.cache_resource(show_spinner=False)
+def _fast_load_history_records(store_dir_str: str) -> tuple[ExperimentConfig, list[ExperimentRecord]]:
     """快速只读恢复本地持久化实验库中的配置与全部运行记录（不加载全量时间序列）。"""
+    store_dir = Path(store_dir_str)
     cfg = unpack((store_dir / "config.json").read_bytes(), "config", ExperimentConfig)
     manifest = unpack((store_dir / "manifest.json").read_bytes(), "manifest", Manifest)
     attempts_dir = store_dir / "attempts"
@@ -577,14 +622,14 @@ def _fast_load_history_records(store_dir: Path) -> tuple[ExperimentConfig, list[
         fpath = attempts_dir / f"{digest(att.run_id.encode())}.json"
         if not fpath.exists():
             continue
-        obj = json.loads(fpath.read_text(encoding="utf-8"))
-        recs.append(_decode(obj["payload"]["record"], ExperimentRecord))
+        recs.append(_decode(_extract_record_dict_fast(fpath), ExperimentRecord))
     return cfg, recs
 
 
-def _fast_load_single_run_data(store_dir: Path, run_id: str) -> RunData | None:
+@st.cache_resource(show_spinner=False)
+def _fast_load_single_run_data(store_dir_str: str, run_id: str) -> RunData | None:
     """按需解码单个历史运行的完整 RunData 用于时间序列、热力图与时间轴回放。"""
-    fpath = store_dir / "attempts" / f"{digest(run_id.encode())}.json"
+    fpath = Path(store_dir_str) / "attempts" / f"{digest(run_id.encode())}.json"
     if not fpath.exists():
         return None
     obj = json.loads(fpath.read_text(encoding="utf-8"))
@@ -675,7 +720,7 @@ def _render_history_tab() -> None:
         with st.spinner("正在只读恢复历史运行记录..."):
             try:
                 st.session_state["loaded_history_path"] = str(chosen_path)
-                st.session_state["loaded_history_data"] = _fast_load_history_records(chosen_path)
+                st.session_state["loaded_history_data"] = _fast_load_history_records(str(chosen_path))
             except Exception as exc:
                 st.error(f"恢复历史实验库失败：{exc}")
                 return
@@ -710,7 +755,7 @@ def _render_history_tab() -> None:
                 "场景": r.identity.scenario_id,
                 "策略": r.identity.strategy_id,
                 "种子": r.identity.seed,
-                "状态": getattr(r.status, "value", str(r.status)),
+                "状态": _record_status(r),
                 "实际利用率(%)": round(util * 100, 2) if util is not None else None,
                 "座位占用率(%)": round(occ * 100, 2) if occ is not None else None,
                 "平均等待(min)": round(wait, 2) if wait is not None else None,
@@ -730,12 +775,12 @@ def _render_history_tab() -> None:
 
         if filtered_recs:
             run_labels = [
-                f"{r.identity.scenario_id} | {r.identity.strategy_id} | seed={r.identity.seed} ({getattr(r.status, 'value', r.status)})"
+                f"{r.identity.scenario_id} | {r.identity.strategy_id} | seed={r.identity.seed} ({_record_status(r)})"
                 for r in filtered_recs
             ]
             pick_idx = st.selectbox("选择单条历史运行回放图表与时间轴", range(len(run_labels)), format_func=lambda i: run_labels[i], key="hist_run_pick")
             picked_rec = filtered_recs[pick_idx]
-            run_data = _fast_load_single_run_data(chosen_path, picked_rec.identity.run_id)
+            run_data = _fast_load_single_run_data(str(chosen_path), picked_rec.identity.run_id)
             if run_data is not None:
                 scene_meta = next(
                     (
@@ -867,7 +912,7 @@ def main() -> None:
                     st.error(f"仿真执行异常：{run_exc}")
 
     # ===================== 3. 结果区 & 4. 历史区 =====================
-    tab_sim, tab_eval, tab_hist = st.tabs(["交互仿真与策略对比", "240次主实验与敏感性分析", "历史记录与导出"])
+    tab_sim, tab_eval, tab_hist = st.tabs(["交互仿真与策略对比", "790次批量实验与压力测试", "历史记录与导出"])
 
     with tab_sim:
         if "last_batch" in st.session_state:

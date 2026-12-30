@@ -77,18 +77,36 @@ def _load_store_fast(
     selected_data: dict[str, RunData] = {}
     attempts_dir = store_dir / "attempts"
 
+    decoder = json.JSONDecoder()
+    needle = '"record":'
     for att in manifest.attempts:
         if not att.sha256:
             continue
         raw = (attempts_dir / f"{digest(att.run_id.encode())}.json").read_bytes()
         if len(raw) != att.size or digest(raw) != att.sha256:
             raise PersistenceError(f"Attempt SHA-256 不一致: {att.run_id}")
-        obj = json.loads(raw.decode("utf-8"))
-        payload = obj["payload"]
-        rec = _decode(payload["record"], ExperimentRecord)
+        rec_dict = None
+        if len(raw) > 65536:
+            tail = raw[-65536:].decode("utf-8", errors="ignore")
+            idx = tail.rfind(needle)
+            if idx != -1:
+                try:
+                    cand, _ = decoder.raw_decode(tail[idx + len(needle):].lstrip())
+                    if isinstance(cand, dict) and "identity" in cand and "metrics" in cand:
+                        rec_dict = cand
+                except json.JSONDecodeError:
+                    rec_dict = None
+        payload = None
+        if rec_dict is None:
+            payload = json.loads(raw.decode("utf-8"))["payload"]
+            rec_dict = payload["record"]
+        rec = _decode(rec_dict, ExperimentRecord)
         records.append(rec)
-        if load_data_predicate is not None and load_data_predicate(rec) and payload.get("data") is not None:
-            selected_data[rec.identity.run_id] = _decode(payload["data"], RunData)
+        if load_data_predicate is not None and load_data_predicate(rec):
+            if payload is None:
+                payload = json.loads(raw.decode("utf-8"))["payload"]
+            if payload.get("data") is not None:
+                selected_data[rec.identity.run_id] = _decode(payload["data"], RunData)
 
     return cfg, manifest.plan, tuple(records), selected_data
 

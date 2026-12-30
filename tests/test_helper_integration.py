@@ -292,3 +292,34 @@ def test_parallel_batch_equivalence_and_stress_test(tmp_path: Path):
     )
     png = save_figure(fig, tmp_path / "stress.png")
     assert png.exists() and png.stat().st_size > 1000
+
+
+def test_streamlit_ui_end_to_end_interactions() -> None:
+    """端到端模拟真实点击 Streamlit 界面：提交仿真、切热力图/滑块、触发全部 5 类异常自检。"""
+    from streamlit.testing.v1 import AppTest
+
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=60)
+    at.run()
+    assert not at.exception
+
+    # 关闭本地写入，点击“开始仿真并对比”验证 _metric_val / _render_phase_cards / 图表与时间轴无报错
+    at.sidebar.checkbox[0].set_value(False)
+    at.sidebar.button[0].click().run()
+    assert not at.exception
+    assert len(at.metric) >= 10
+
+    # 切换热力图模式并拖动分钟级回放滑块
+    at.radio[0].set_value("idle").run()
+    assert not at.exception
+    sliders = [s for s in at.slider if s.key == "live_playback_slider"]
+    assert sliders
+    sliders[0].set_value(90).run()
+    assert not at.exception
+
+    # 一键触发侧边栏全部 5 类异常输入自检按钮
+    demo_btns = [b for b in at.sidebar.button if b.key and b.key.startswith("demo_err_")]
+    assert len(demo_btns) == 5
+    for btn in demo_btns:
+        btn.click().run()
+        assert not at.exception
+        assert len(at.error) >= 1
